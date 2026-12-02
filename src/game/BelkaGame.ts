@@ -407,6 +407,7 @@ export class BelkaGame {
             // Нельзя сливать неигранного туза под взятку напарника. Масть считается
             // сыгранной только после захода с неё первым, а не после простого сброса.
             if (
+                player.cards.length > 1 &&
                 leadPlayerIsTeammate &&
                 leadIsNonTrumpSuit &&
                 !playerHasLeadSuit &&
