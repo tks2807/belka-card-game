@@ -304,7 +304,8 @@ export class BelkaGame {
             // Если обе карты некозырные - сортируем по масти, затем по силе (от старших к младшим)
             if (!aTrump && !bTrump) {
                 if (a.suit !== b.suit) {
-                    return a.suit.localeCompare(b.suit);
+                    const suitOrder: CardSuit[] = ['♣', '♠', '♥', '♦'];
+                    return suitOrder.indexOf(a.suit) - suitOrder.indexOf(b.suit);
                 }
                 return this.getCardValue(b) - this.getCardValue(a); // Обратный порядок для убывания
             }
