@@ -399,22 +399,15 @@ export class BelkaGame {
                 // Если у игрока нет карт масти первой карты, он может ходить любой картой (включая валетов)
             }
 
-            const leadPlayerId = this.state.tableCards[0].playerId;
-            const leadPlayerIsTeammate = this.areTeammates(playerId, leadPlayerId);
-            const leadIsNonTrumpSuit = firstCard.rank !== 'J' && firstCard.suit !== this.state.trump;
-            const playerHasLeadSuit = player.cards.some(c => c.suit === firstCardSuit && c.rank !== 'J');
-            const isOffSuitNonTrumpAce = card.rank === 'A' && card.suit !== this.state.trump;
+            const isRestrictedAce = (c: Card): boolean => c.rank === 'A' && c.suit !== this.state.trump &&
+                (isFirstCardTrump || c.suit !== firstCardSuit) && !this.state.startedSuits.includes(c.suit);
 
-            // Нельзя сливать неигранного туза под взятку напарника. Масть считается
-            // сыгранной только после захода с неё первым, а не после простого сброса.
+            // Неигранного некозырного туза нельзя сбрасывать под другую масть, если есть иной допустимый ход.
+            // Масть считается сыгранной только после захода с неё первым, а не после сброса.
+            // Если такой туз прошёл проверки выше, обязательной масти/козырей нет: остальные карты тоже допустимы.
             if (
-                player.cards.length > 1 &&
-                leadPlayerIsTeammate &&
-                leadIsNonTrumpSuit &&
-                !playerHasLeadSuit &&
-                isOffSuitNonTrumpAce &&
-                !this.state.startedSuits.includes(card.suit) &&
-                this.isLeadPlayerCurrentlyWinning()
+                isRestrictedAce(card) &&
+                player.cards.some(c => !isRestrictedAce(c))
             ) {
                 return {
                     success: false,
