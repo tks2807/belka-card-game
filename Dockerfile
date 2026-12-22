@@ -38,6 +38,7 @@ WORKDIR /app
 
 # Copy compiled files and dependencies
 COPY --from=builder /app/dist ./dist
+COPY frontend/ ./frontend/
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/package.json .
 

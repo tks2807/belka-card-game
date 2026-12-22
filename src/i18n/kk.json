@@ -55,6 +55,7 @@
   "error.alreadyStarted": "Ойын басталып кетті!",
   "lobby.notEnoughPlayers": "Ойыншылар жеткіліксіз! Қазіргі саны: {0}/4",
   "game.chooseCard": "Карта таңдау 🃏",
+  "game.openTable": "3D үстелді ашу 🐿",
   "rematch.noPreviousGame": "Қайта ойнауға алдыңғы ойын жоқ. /join қолданыңыз.",
   "rematch.unavailable": "Қайта ойнау аяқталған ойыннан кейін сол төрт ойыншымен қолжетімді.",
   "rematch.started": "🔁 Қайта ойын! {0}",

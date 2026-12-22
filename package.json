@@ -8,6 +8,7 @@
     "test:mvp": "npm run build && node --test scripts/mvp.test.cjs",
     "test:i18n": "npm run build && node --test scripts/i18n.test.cjs",
     "test:rating": "npm run build && node --test scripts/rating.test.cjs",
+    "test:miniapp": "npm run build && node --test scripts/miniapp.test.cjs",
     "copy-files": "copyfiles -u 1 \"src/**/*.sql\" \"src/**/*.json\" dist",
     "dev": "nodemon src/index.ts"
   },
@@ -20,6 +21,7 @@
     "proxy-agent": "^6.3.1",
     "socks-proxy-agent": "^8.0.2",
     "telegraf": "^4.12.2",
+    "three": "^0.188.0",
     "tslib": "^2.8.1"
   },
   "devDependencies": {

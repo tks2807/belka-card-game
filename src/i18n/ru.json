@@ -55,6 +55,7 @@
   "error.alreadyStarted": "Игра уже запущена!",
   "lobby.notEnoughPlayers": "Недостаточно игроков! Текущее количество: {0}/4",
   "game.chooseCard": "Выбрать карту 🃏",
+  "game.openTable": "Открыть 3D-стол 🐿",
   "rematch.noPreviousGame": "Предыдущей игры для реванша нет. Используйте /join.",
   "rematch.unavailable": "Реванш доступен после завершённой игры с теми же четырьмя игроками.",
   "rematch.started": "🔁 Реванш! {0}",

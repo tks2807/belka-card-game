@@ -2,12 +2,13 @@ import { Telegraf, Markup, Context } from 'telegraf';
 import * as dotenv from 'dotenv';
 import { message } from 'telegraf/filters';
 import { BelkaGame } from './game/BelkaGame';
-import { Player, CardSuit, Card, TableCard, GameState, CardRank } from './types/game.types';
+import { Player, CardSuit, Card, TableCard, GameState, CardRank, MoveResult } from './types/game.types';
 import { StatsService } from './services/StatsService';
 import { chatManager } from './services/ChatManager';
 import { LocaleService } from './services/LocaleService';
 import { Locale, t, translate, localize, withLocale, currentLocale, metadataText, seasonName } from './i18n';
 import { titleName, normalizeTitle } from './i18n/titles';
+import { createWebApp } from './webapp';
 import setupDatabase from './db/setupDatabase';
 import pool from './db';
 import * as https from 'https';
@@ -659,6 +660,20 @@ bot.on('inline_query', async (ctx) => {
     }
 });
 
+const miniAppEnabled = process.env['MINI_APP_ENABLED'] === 'true';
+
+// Клавиатура партии. Ссылка на 3D-стол нужна на старте и в итогах раунда, в каждом ходе она лишняя. В группах кнопки web_app недоступны, поэтому Mini App открывается прямой ссылкой.
+function gameKeyboard(chatId: number, withTable = false) {
+  const chooseCard = [{ text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }];
+  if (!withTable || !miniAppEnabled || !bot.botInfo) return { inline_keyboard: [chooseCard] };
+  return {
+    inline_keyboard: [
+      [{ text: localize('game.openTable'), url: `https://t.me/${bot.botInfo.username}?startapp=${chatId}` }],
+      chooseCard
+    ]
+  };
+}
+
 // Безопасная отправка сообщений
 async function safeSendMessage(ctx: any, text: string, extra?: any) {
   try {
@@ -932,11 +947,7 @@ bot.command('startbelka', async (ctx) => {
         
         // Отправляем информацию о начальном состоянии игры в чат
         await safeSendMessage(ctx, gameSummary, {
-          reply_markup: {
-              inline_keyboard: [[
-                  { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-              ]]
-          }
+          reply_markup: gameKeyboard(actualChatId, true)
       });
 
         // Запускаем таймер для первого игрока
@@ -1010,11 +1021,7 @@ bot.command('startwalka', async (ctx) => {
         
         // Отправляем информацию о начальном состоянии игры в чат
         await safeSendMessage(ctx, gameSummary, {
-          reply_markup: {
-              inline_keyboard: [[
-                  { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-              ]]
-          }
+          reply_markup: gameKeyboard(actualChatId, true)
       });
 
         // Запускаем таймер для первого игрока
@@ -1041,7 +1048,7 @@ bot.command('rematch', async (ctx) => {
     const next = game.getGameState();
     initEmojiMapForDeal(actualChatId);
     next.players.forEach(player => playerCardsInPrivateChat.set(player.id, { cards: [...player.cards], gameId: actualChatId }));
-    await safeSendMessage(ctx, localize('rematch.started', { 0: summary }), { reply_markup: { inline_keyboard: [[{ text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }]] } });
+    await safeSendMessage(ctx, localize('rematch.started', { 0: summary }), { reply_markup: gameKeyboard(actualChatId, true) });
     const first = next.players[next.currentPlayerIndex];
     if (first) setMoveTimer(actualChatId, first.id);
 });
@@ -1077,11 +1084,7 @@ bot.command('state', async (ctx) => {
         // Получаем и отправляем информацию о текущем состоянии игры
         const gameSummary = game.getGameSummary();
         await safeSendMessage(ctx, gameSummary, {
-            reply_markup: {
-                inline_keyboard: [[
-                    { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-                ]]
-            }
+            reply_markup: gameKeyboard(actualChatId, true)
         });
     } catch (error) {
         console.error('Ошибка в команде /state:', error);
@@ -1355,11 +1358,7 @@ async function makeAutoMoveLocalized(chatId: number, playerId: number) {
         scheduleClearTrackedMoveMessages(chatId, 1500);
         const sent = await bot.telegram.sendMessage(chatId, result.roundSummary, {
           parse_mode: 'HTML',
-          reply_markup: {
-            inline_keyboard: [[
-              { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-            ]]
-          }
+          reply_markup: gameKeyboard(chatId)
         });
         // Тречим сводку раунда, если это ещё не финальные результаты всего раунда
         if (!result.isGameRoundComplete) {
@@ -1368,11 +1367,7 @@ async function makeAutoMoveLocalized(chatId: number, playerId: number) {
         if (result.isGameRoundComplete && result.roundResults) {
           await bot.telegram.sendMessage(chatId, result.roundResults, {
             parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [[
-                { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-              ]]
-            }
+            reply_markup: gameKeyboard(chatId, true)
           });
         }
       }
@@ -1920,11 +1915,7 @@ bot.command('swap', async (ctx) => {
     // Получаем и отправляем информацию о текущем состоянии игры
     const gameSummary = game.getGameSummary();
     await safeSendMessage(ctx, gameSummary, {
-        reply_markup: {
-            inline_keyboard: [[
-                { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-            ]]
-        }
+        reply_markup: gameKeyboard(actualChatId)
     });
   } catch (error) {
     console.error('Ошибка в команде /swap:', error);
@@ -2210,6 +2201,134 @@ async function sendPlayerCardsAsStickers(ctx: any, player: Player, gameState: Ga
     }
 }
 
+// Общий для чата и Mini App путь хода: движок, сохранение партии и карты для инлайн-режима.
+async function applyMove(chatId: number, game: BelkaGame, playerId: number, cardIndex: number): Promise<MoveResult> {
+    const result = await game.makeMove(playerId, cardIndex);
+
+    console.log(`[LOG] Результат хода:`, JSON.stringify(result, null, 2));
+    
+    // Добавляем детальное логирование объекта result
+    console.log(`[LOG] Свойства объекта result:`);
+    console.log(`- success: ${result.success}`);
+    console.log(`- message: ${result.message || 'отсутствует'}`);
+    console.log(`- isRoundComplete: ${result.isRoundComplete}`);
+    console.log(`- isGameRoundComplete: ${result.isGameRoundComplete}`);
+    console.log(`- roundSummary: ${result.roundSummary ? 'присутствует' : 'отсутствует'}`);
+    console.log(`- roundResults: ${result.roundResults ? 'присутствует' : 'отсутствует'}`);
+
+    if (!result.success) return result;
+
+    // Очищаем таймер текущего игрока, так как ход был сделан
+    clearMoveTimer(chatId);
+
+    // Сохраняем/удаляем состояние игры (#6)
+    {
+        const stateAfterMove = game.getGameState();
+        if (stateAfterMove.isActive) {
+            saveGameState(chatId, game).catch(console.error);
+        } else {
+            deleteGameState(chatId).catch(console.error);
+        }
+    }
+
+    // Обновляем карты в хранилище для всех игроков
+    game.getGameState().players.forEach(player => {
+        if (player.cards.length > 0) {
+            playerCardsInPrivateChat.set(player.id, {
+                cards: [...player.cards],
+                gameId: chatId
+            });
+        } else {
+            playerCardsInPrivateChat.delete(player.id);
+        }
+    });
+
+    return result;
+}
+
+// Рассказывает чату об успешном ходе, откуда бы он ни был сделан.
+async function announceMove(
+    chatId: number, game: BelkaGame, result: MoveResult,
+    reply: (text: string, extra?: any) => Promise<{ message_id: number }>
+): Promise<void> {
+    // Добавляем подробное логирование
+    console.log(`[LOG] isRoundComplete: ${result.isRoundComplete}`);
+    console.log(`[LOG] isGameRoundComplete: ${result.isGameRoundComplete}`);
+    console.log(`[LOG] roundSummary exists: ${!!result.roundSummary}`);
+    console.log(`[LOG] roundResults exists: ${!!result.roundResults}`);
+
+    // Если раунд завершен, отправляем сводку
+    if (result.isRoundComplete && result.roundSummary) {
+        // Перед отправкой новой сводки удалим прошлые сообщения о ходе с небольшой задержкой
+        scheduleClearTrackedMoveMessages(chatId, 1500);
+        console.log(`[LOG] Отправка сводки раунда: ${result.roundSummary.substring(0, 50)}...`);
+        const sent = await reply(result.roundSummary, {
+          reply_markup: gameKeyboard(chatId)
+        });
+        // Тречим сводку раунда, если это ещё не финальные результаты всего раунда
+        if (!result.isGameRoundComplete) {
+          trackMoveMessage(chatId, sent.message_id);
+        }
+        // Если раунд игры завершен (все карты сыграны), отправляем результаты раунда
+        if (result.isGameRoundComplete && result.roundResults) {
+            console.log(`[LOG] Отправка результатов раунда: ${result.roundResults.substring(0, 50)}...`);
+            await reply(result.roundResults, {
+              reply_markup: gameKeyboard(chatId, true)
+          });
+        } else if (result.roundResults) {
+            // Отправляем результаты раунда даже если isGameRoundComplete не установлено,
+            // но результаты есть (возможный баг)
+            console.log(`[LOG] isGameRoundComplete не установлено, но есть результаты раунда - отправляем`);
+            await reply(result.roundResults);
+        } else {
+            console.log(`[LOG] Внимание: результаты раунда не отправлены. isGameRoundComplete: ${result.isGameRoundComplete}, roundResults: ${!!result.roundResults}`);
+        }
+
+        // Если игра ещё активна, запускаем таймер для следующего игрока
+        const stateAfterRound = game.getGameState();
+        if (stateAfterRound.isActive) {
+            const nextP = stateAfterRound.players[stateAfterRound.currentPlayerIndex];
+            if (nextP) {
+                setMoveTimer(chatId, nextP.id);
+            }
+        }
+    }
+
+    // Получаем обновленное состояние игры для формирования сообщения
+    const updatedState = game.getGameState();
+    const newCurrentPlayer = updatedState.players[updatedState.currentPlayerIndex];
+
+    // Отправляем сообщение о ходе только если раунд не завершен
+    if (!result.isRoundComplete) {
+        // Снимок и удаление предыдущих сообщений о ходе (не финальные итоги)
+        scheduleClearTrackedMoveMessages(chatId, 1500);
+        // Формируем сообщение о ходе в новом формате
+        let moveMessage = localize('state.table');
+        updatedState.tableCards.forEach(tableCard => {
+            if (!tableCard) return; // Пропускаем, если карта не определена
+            
+            const player = updatedState.players.find(p => p && p.id === tableCard.playerId);
+            if (player) {
+                moveMessage += `${player.username}: ${tableCard.card.suit}${tableCard.card.rank}\n`;
+            } else {
+                moveMessage += localize('state.unknownPlayerCard', { 0: tableCard.card.suit, 1: tableCard.card.rank });
+            }
+        });
+
+        // Добавляем информацию о следующем игроке
+        if (newCurrentPlayer) {
+            moveMessage += localize('state.currentTurn', { 0: newCurrentPlayer.username });
+            // Устанавливаем таймер для следующего игрока
+            setMoveTimer(chatId, newCurrentPlayer.id);
+        }
+
+        const sent = await reply(moveMessage, {
+          reply_markup: gameKeyboard(chatId)
+        });
+        trackMoveMessage(chatId, sent.message_id);
+    }
+}
+
 // Обработчик стикеров и текста для ходов в игре
 bot.on(['sticker', 'text'], async (ctx) => {
     try {
@@ -2334,138 +2453,15 @@ bot.on(['sticker', 'text'], async (ctx) => {
             console.log(`[LOG] Делаем ход игроком ${currentPlayer.username} картой ${cardInfo.suit}${cardInfo.rank} (индекс: ${cardIndex})`);
             
             // Делаем ход и получаем результат
-            const result = await game.makeMove(currentPlayer.id, cardIndex);
-            
-            console.log(`[LOG] Результат хода:`, JSON.stringify(result, null, 2));
-            
-            // Добавляем детальное логирование объекта result
-            console.log(`[LOG] Свойства объекта result:`);
-            console.log(`- success: ${result.success}`);
-            console.log(`- message: ${result.message || 'отсутствует'}`);
-            console.log(`- isRoundComplete: ${result.isRoundComplete}`);
-            console.log(`- isGameRoundComplete: ${result.isGameRoundComplete}`);
-            console.log(`- roundSummary: ${result.roundSummary ? 'присутствует' : 'отсутствует'}`);
-            console.log(`- roundResults: ${result.roundResults ? 'присутствует' : 'отсутствует'}`);
-            
+            const result = await applyMove(actualChatId, game, currentPlayer.id, cardIndex);
+
             if (!result.success) {
                 console.log(`[LOG] Ход не удался: ${result.message}`);
                 await ctx.reply(result.message || localize('move.failed'));
                 return;
             }
 
-            // Очищаем таймер текущего игрока, так как ход был сделан
-            clearMoveTimer(actualChatId);
-
-            // Сохраняем/удаляем состояние игры (#6)
-            {
-                const stateAfterMove = game.getGameState();
-                if (stateAfterMove.isActive) {
-                    saveGameState(actualChatId, game).catch(console.error);
-                } else {
-                    deleteGameState(actualChatId).catch(console.error);
-                }
-            }
-
-            // Добавляем подробное логирование
-            console.log(`[LOG] isRoundComplete: ${result.isRoundComplete}`);
-            console.log(`[LOG] isGameRoundComplete: ${result.isGameRoundComplete}`);
-            console.log(`[LOG] roundSummary exists: ${!!result.roundSummary}`);
-            console.log(`[LOG] roundResults exists: ${!!result.roundResults}`);
-
-            // Если раунд завершен, отправляем сводку
-            if (result.isRoundComplete && result.roundSummary) {
-                // Перед отправкой новой сводки удалим прошлые сообщения о ходе с небольшой задержкой
-                scheduleClearTrackedMoveMessages(actualChatId, 1500);
-                console.log(`[LOG] Отправка сводки раунда: ${result.roundSummary.substring(0, 50)}...`);
-                const sent = await ctx.reply(result.roundSummary, {
-                  reply_markup: {
-                      inline_keyboard: [[
-                          { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-                      ]]
-                  }
-                });
-                // Тречим сводку раунда, если это ещё не финальные результаты всего раунда
-                if (!result.isGameRoundComplete) {
-                  trackMoveMessage(actualChatId, sent.message_id);
-                }
-                // Если раунд игры завершен (все карты сыграны), отправляем результаты раунда
-                if (result.isGameRoundComplete && result.roundResults) {
-                    console.log(`[LOG] Отправка результатов раунда: ${result.roundResults.substring(0, 50)}...`);
-                    await ctx.reply(result.roundResults, {
-                      reply_markup: {
-                          inline_keyboard: [[
-                              { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-                          ]]
-                      }
-                  });
-                } else if (result.roundResults) {
-                    // Отправляем результаты раунда даже если isGameRoundComplete не установлено,
-                    // но результаты есть (возможный баг)
-                    console.log(`[LOG] isGameRoundComplete не установлено, но есть результаты раунда - отправляем`);
-                    await ctx.reply(result.roundResults);
-                } else {
-                    console.log(`[LOG] Внимание: результаты раунда не отправлены. isGameRoundComplete: ${result.isGameRoundComplete}, roundResults: ${!!result.roundResults}`);
-                }
-
-                // Если игра ещё активна, запускаем таймер для следующего игрока
-                const stateAfterRound = game.getGameState();
-                if (stateAfterRound.isActive) {
-                    const nextP = stateAfterRound.players[stateAfterRound.currentPlayerIndex];
-                    if (nextP) {
-                        setMoveTimer(actualChatId, nextP.id);
-                    }
-                }
-            }
-
-            // Получаем обновленное состояние игры для формирования сообщения
-            const updatedState = game.getGameState();
-            const newCurrentPlayer = updatedState.players[updatedState.currentPlayerIndex];
-
-            // Отправляем сообщение о ходе только если раунд не завершен
-            if (!result.isRoundComplete) {
-                // Снимок и удаление предыдущих сообщений о ходе (не финальные итоги)
-                scheduleClearTrackedMoveMessages(actualChatId, 1500);
-                // Формируем сообщение о ходе в новом формате
-                let moveMessage = localize('state.table');
-                updatedState.tableCards.forEach(tableCard => {
-                    if (!tableCard) return; // Пропускаем, если карта не определена
-                    
-                    const player = updatedState.players.find(p => p && p.id === tableCard.playerId);
-                    if (player) {
-                        moveMessage += `${player.username}: ${tableCard.card.suit}${tableCard.card.rank}\n`;
-                    } else {
-                        moveMessage += localize('state.unknownPlayerCard', { 0: tableCard.card.suit, 1: tableCard.card.rank });
-                    }
-                });
-
-                // Добавляем информацию о следующем игроке
-                if (newCurrentPlayer) {
-                    moveMessage += localize('state.currentTurn', { 0: newCurrentPlayer.username });
-                    // Устанавливаем таймер для следующего игрока
-                    setMoveTimer(actualChatId, newCurrentPlayer.id);
-                }
-
-                const sent = await ctx.reply(moveMessage, {
-                  reply_markup: {
-                      inline_keyboard: [[
-                          { text: localize('game.chooseCard'), switch_inline_query_current_chat: '' }
-                      ]]
-                  }
-                });
-                trackMoveMessage(actualChatId, sent.message_id);
-            }
-
-            // Обновляем карты в хранилище для всех игроков
-            updatedState.players.forEach(player => {
-                if (player.cards.length > 0) {
-                    playerCardsInPrivateChat.set(player.id, {
-                        cards: [...player.cards],
-                        gameId: actualChatId // Используем actualChatId вместо chatId
-                    });
-                } else {
-                    playerCardsInPrivateChat.delete(player.id);
-                }
-            });
+            await announceMove(actualChatId, game, result, (text, extra) => ctx.reply(text, extra));
         } else {
             // Стикер не распознан как карта
             console.log(`[LOG] Не удалось определить карту по стикеру или тексту`);
@@ -2480,6 +2476,36 @@ bot.on(['sticker', 'text'], async (ctx) => {
         await ctx.reply(localize('move.error'));
     }
 });
+
+// Mini App с 3D-столом: те же партии, что и в чатах
+const webApp = miniAppEnabled ? createWebApp({
+    token: process.env['BOT_TOKEN'] || '',
+    async findTable(userId, startParam) {
+        const seated = [...games].filter(([, game]) => game.getGameState().players.some(player => player.id === userId));
+        // Из ссылки чата открываем только стол этого чата, из профиля бота — текущую партию игрока.
+        const found = startParam
+            ? seated.find(([chatId]) => chatId === chatManager.getActualChatId(Number(startParam)))
+            : seated.find(([, game]) => game.getGameState().isActive) ?? seated[0];
+        return found && { chatId: found[0], game: found[1], locale: await localeService.get(found[0]) };
+    },
+    play({ chatId, game, locale }, userId, card) {
+        return withLocale(locale, async () => {
+            game.setLocale(locale);
+            const player = game.getGameState().players.find(item => item.id === userId);
+            const cardIndex = player ? player.cards.findIndex(item => cardKey(item) === card) : -1;
+            if (cardIndex === -1) return { success: false, message: localize('move.noSuchCard') };
+            const result = await applyMove(chatId, game, userId, cardIndex);
+            // Ход уже сделан: ответ игроку не ждёт Telegram и не зависит от его ошибок.
+            if (result.success) {
+                announceMove(chatId, game, result, (text, extra) => bot.telegram.sendMessage(chatId, text, extra))
+                    .catch(error => console.error('[WEBAPP] Не удалось отправить ход в чат:', error));
+            }
+            return result;
+        });
+    }
+}) : undefined;
+webApp?.on('error', error => console.error('[WEBAPP] Ошибка сервера:', error));
+databaseReady.then(() => webApp?.listen(Number(process.env['PORT']) || 3000));
 
 // Запускаем бота
 databaseReady.then(() => bot.launch()).then(async () => {
@@ -2520,5 +2546,9 @@ bot.command('inline_setup', async (ctx) => {
 });
 
 // Обработка остановки бота
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
+function closeWebApp() {
+    webApp?.close();
+    webApp?.closeAllConnections();
+}
+process.once('SIGINT', () => { closeWebApp(); bot.stop('SIGINT'); });
+process.once('SIGTERM', () => { closeWebApp(); bot.stop('SIGTERM'); });
