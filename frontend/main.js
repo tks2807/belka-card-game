@@ -2,6 +2,8 @@ import { createScene, SUIT_PATHS, isRed } from './scene.js';
 
 const TEXT = {
   ru: {
+    reactions: 'Реакции', mock: 'Подразнить', laugh: 'Расхохотаться', toss: 'Швырнуть карты', cryBaby: 'Поплакать',
+    failed: 'Не удалось отправить реакцию',
     trump: 'Козырь', hand: 'Мои карты',
     myTurn: 'Ваш ход', turn: name => `Ходит ${name}`, took: name => `Взятку берёт ${name}`, iTook: 'Взятка ваша',
     waiting: n => `Игроков за столом: ${n} из 4. Остальным нужно написать /join в чате`,
@@ -11,6 +13,8 @@ const TEXT = {
     auth: 'Откройте игру кнопкой в Telegram', offline: 'Нет связи, пробую снова', no3d: '3D здесь не работает. Играйте картами в чате'
   },
   kk: {
+    reactions: 'Реакциялар', mock: 'Мазақтау', laugh: 'Қарқылдап күлу', toss: 'Карталарды лақтыру', cryBaby: 'Жылау',
+    failed: 'Реакция жіберілмеді',
     trump: 'Көзір', hand: 'Менің карталарым',
     myTurn: 'Сіздің жүрісіңіз', turn: name => `Жүріс: ${name}`, took: name => `Қолды алған: ${name}`, iTook: 'Қолды сіз алдыңыз',
     waiting: n => `Үстелдегі ойыншылар: ${n} / 4. Қалғандары чатта /join жазуы керек`,
@@ -68,11 +72,57 @@ let scene;
 try {
   scene = createScene($('canvas'), {
     onCard: play,
+    onReaction(seat, active) { names[seat - 1].classList.toggle('reacting', active); },
     onLabel(seat, x, y) { anchors[seat] = { x, y }; placeName(seat); }
   });
 } catch (error) {
   console.error(error);
   setStatus(text.no3d);
+}
+
+const toggle = $('reaction-toggle');
+const menu = $('reaction-menu');
+function closeMenu() {
+  menu.hidden = true;
+  toggle.setAttribute('aria-expanded', 'false');
+}
+function showMenu() {
+  menu.replaceChildren(...['mock', 'laugh', 'toss', 'cryBaby'].map(key => {
+    const button = document.createElement('button');
+    button.textContent = text[key];
+    button.onclick = () => {
+      closeMenu();
+      sendReaction(key);
+    };
+    return button;
+  }));
+  menu.hidden = false;
+  toggle.setAttribute('aria-expanded', 'true');
+  menu.querySelector('button').focus({ preventScroll: true });
+}
+toggle.onclick = () => menu.hidden ? showMenu() : closeMenu();
+document.addEventListener('pointerdown', event => {
+  if (menu.hidden || $('reactions').contains(event.target)) return;
+  closeMenu();
+  if (event.target === $('canvas')) event.stopPropagation();
+}, true);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !menu.hidden) { closeMenu(); toggle.focus(); }
+});
+async function sendReaction(kind) {
+  if (toggle.disabled) return;
+  toggle.disabled = true;
+  try {
+    const result = await request('/api/emote', { method: 'POST', body: JSON.stringify({ kind }) });
+    if (result.ok) {
+      scene.react(0, { kind, id: result.id });
+      telegram()?.HapticFeedback?.impactOccurred('light');
+    } else if (result.error !== 'cooldown') flash(text.failed);
+  } catch {
+    flash(text.failed);
+  } finally {
+    toggle.disabled = false;
+  }
 }
 
 // ---------- Отрисовка состояния ----------
@@ -136,6 +186,13 @@ function apply(view) {
   document.documentElement.lang = view.locale;
   const finished = current && trickKey(view) && trickKey(view) !== trickKey(current);
   current = view;
+  $('reactions').hidden = !view.seats[0];
+  toggle.title = text.reactions;
+  toggle.setAttribute('aria-label', text.reactions);
+  // Ответ может прийти уже после сворачивания. Не помечаем жесты просмотренными в фоне.
+  if (!document.hidden) view.seats.forEach((seat, i) => {
+    if (seat?.emote) scene.react(i, seat.emote);
+  });
   if (finished) {
     clearTimeout(trickTimer);
     const { cards, winner } = view.lastTrick;
@@ -191,18 +248,25 @@ async function play(card) {
 }
 
 // shortcut: опрос раз в секунду, при сотнях одновременных столов перейти на WebSocket.
+let pollTimer;
+let polling = false;
 async function poll() {
+  clearTimeout(pollTimer);
+  if (polling || document.hidden) return;
   let retry = true;
-  if (!document.hidden && !moving) {
+  if (!moving) {
+    polling = true;
     try {
       const { error } = await request('/api/state');
       if (error === 'auth') { setStatus(text.auth); retry = false; }
       if (error === 'no_table') setStatus(text.noTable);
     } catch {
       setStatus(text.offline);
+    } finally {
+      polling = false;
     }
   }
-  if (retry) setTimeout(poll, POLL_MS);
+  if (retry && !document.hidden) pollTimer = setTimeout(poll, POLL_MS);
 }
 
 addEventListener('load', () => {
@@ -210,4 +274,7 @@ addEventListener('load', () => {
   telegram()?.expand();
   telegram()?.disableVerticalSwipes?.();
 });
-if (scene) poll();
+if (scene) {
+  document.addEventListener('visibilitychange', poll);
+  poll();
+}

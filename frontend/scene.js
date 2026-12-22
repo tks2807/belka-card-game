@@ -1,3 +1,4 @@
+import { animateSquirrel, startReaction, clearReaction } from './emotes.js';
 import * as THREE from '/vendor/three.module.js';
 
 export const SUIT_PATHS = {
@@ -155,6 +156,7 @@ function squirrel(palette, seat) {
   tail.add(bushyTail(furMaterial(palette.dark)));
   tail.scale.set(seat === 1 ? -0.82 : 0.82, 0.79, 0.75);
 
+  const torso = new THREE.Group();
   const body = new THREE.Group();
   body.add(ball(coat, 0.57, 0, 0.68, 0, 1, 1.15, 0.9),
     ball(pale, 0.42, 0, 0.63, 0.24, 1, 1.1, 0.78));
@@ -174,29 +176,76 @@ function squirrel(palette, seat) {
     // Отдельные объёмные детали мордочки, прищур меняет только глаза.
     eyes.add(ball(espresso, 0.086, side * 0.307, 0, 0.595, 1, 1.17, 0.88));
     head.add(ball(pale, 0.23, side * 0.128, -0.206, 0.539, 1.06, 0.87, 0.91));
-    body.add(ball(coat, 0.19, side * 0.47, 0.92, 0.47, 1, 1, 1.65),
-      ball(coat, 0.15, side * 0.44, 0.96, 0.79),
-      ball(pale, 0.22, side * 0.34, 0.22, 0.29, 1, 0.86, 1.28));
+    root.add(ball(pale, 0.22, side * 0.34, 0.22, 0.29, 1, 0.86, 1.28));
   }
   head.add(ball(espresso, 0.092, 0, -0.094, 0.731, 1.17, 0.79, 0.81));
   const fan = new THREE.Group();
-  fan.position.set(0, 0.98, 1.02);
-  fan.rotation.x = -0.42;
-  root.add(tail, body, head, fan);
-  root.userData = { tail, body, head, eyes, fan, count: 0 };
+  const grip = new THREE.Group();
+  const palm = ball(coat, 0.154, 0, 0, 0);
+  grip.add(palm, fan);
+  torso.add(body, head, grip);
+  root.add(tail, torso);
+  const mouth = ball(espresso, 0.16, 0, -0.31, 0.729, 1, 1, 0.37);
+  mouth.visible = false;
+  const tongue = ball(furMaterial(0xe38270), 0.093, 0, -0.075, 0.13, 1, 0.55, 0.55);
+  const teeth = ball(furMaterial(0xffefce), 0.134, 0, 0.063, 0.133, 1, 0.32, 0.43);
+  mouth.add(tongue, teeth);
+  const brows = [-1, 1].map(side => ball(espresso, 0.125, side * 0.29, 0.22, 0.585, 1, 0.26, 0.32));
+  brows.forEach(brow => { brow.visible = false; });
+  head.add(mouth, ...brows);
+  const arm = (side, hand) => {
+    const upper = ball(coat, 1, 0, 0, 0, 0.167, 0.35, 0.167);
+    const lower = ball(coat, 1, 0, 0, 0, 0.14, 0.345, 0.14);
+    torso.add(upper, lower);
+    return { side, hand, upper, lower, shoulder: vec(0.45 * side, 1.04, 0.28),
+      axis: vec(0, 0, 0), elbow: vec(0, 0, 0), pole: vec(0, 0, 0) };
+  };
+  const wrist = new THREE.Group();
+  const pawTone = furMaterial(palette.light);
+  const index = new THREE.Group();
+  index.position.set(-0.075, 0.085, 0.09);
+  index.add(limb(pawTone, vec(0, 0, 0), vec(0, 0, 0.15), 0.053));
+  index.rotation.y = Math.PI / 2;
+  const relaxed = new THREE.Group();
+  relaxed.add(ball(coat, 0.153, 0, 0, 0), index,
+    ball(pawTone, 0.078, 0.116, 0.083, -0.03, 0.92, 1, 1.4));
+  for (const y of [-0.085, -0.028, 0.029]) relaxed.add(ball(pawTone, 0.055, 0, y, 0.102, 1.8, 0.85, 1));
+  const folded = relaxed.clone();
+  folded.scale.x = -1;
+  folded.visible = false;
+  grip.add(folded);
+  const fist = new THREE.Group();
+  fist.add(ball(coat, 0.14, -0.075, -0.077, 0, 0.87, 0.73, 1.28));
+  // Пальцы охватывают горизонтальную ось кисти. Большой палец со стороны подбородка.
+  for (let i = 0; i < 4; i++) {
+    const finger = new THREE.Mesh(new THREE.TorusGeometry(0.117 - i * 0.006, 0.044, 10, 24, 4.85), pawTone);
+    finger.position.set(0, 0.038, -0.118 + i * 0.078);
+    finger.rotation.z = -0.33;
+    fist.add(finger);
+  }
+  fist.add(limb(pawTone, vec(-0.026, -0.089, -0.148), vec(0.113, -0.01, -0.148), 0.053));
+  fist.visible = false;
+  wrist.add(relaxed, fist);
+  torso.add(wrist);
+  const right = arm(-1, wrist), left = arm(1, grip);
+  const deck = new THREE.Group();
+  root.add(deck);
+  root.userData = { tail, torso, body, head, eyes, fan, count: 0, mouth, tongue, teeth, brows,
+    right, left, wrist, index, relaxed, fist, palm, folded, deck, back: cardMaterial('back'), cardGeometry,
+    pitch: -0.57, reaction: null, lastEvent: 0 };
   return root;
 }
 
 function setFan(fan, count) {
-  fan.clear();
-  for (let i = 0; i < count; i++) {
-    const card = new THREE.Mesh(cardGeometry, cardMaterial('back'));
+  // Веер крепится к левой лапе. При смене числа карт хват остаётся на краю.
+  while (fan.children.length > count) fan.remove(fan.children.at(-1));
+  while (fan.children.length < count) fan.add(new THREE.Mesh(cardGeometry, cardMaterial('back')));
+  fan.children.forEach((card, i) => {
     const offset = i - (count - 1) / 2;
-    card.scale.setScalar(0.4);
-    card.position.set(offset * 0.105, 0.2 - offset * offset * 0.007, i * 0.006);
-    card.rotation.z = -offset * 0.1;
-    fan.add(card);
-  }
+    card.scale.setScalar(0.37);
+    card.position.set((i - count + 1) * 0.105, 0.19 - offset * offset * 0.004, i * 0.007);
+    card.rotation.z = -offset * 0.105;
+  });
 }
 
 // Плюшевые лапки с подушечками.
@@ -278,7 +327,7 @@ function sunlight(scene) {
 }
 
 // ---------- Сцена ----------
-export function createScene(canvas, { onCard, onLabel }) {
+export function createScene(canvas, { onCard, onLabel, onReaction }) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.shadowMap.enabled = true;
@@ -295,7 +344,16 @@ export function createScene(canvas, { onCard, onLabel }) {
   Object.assign(sun.shadow.camera, { left: -5, right: 5, top: 5, bottom: -5 });
   sun.shadow.bias = -0.002;
 
-  const rivals = [null, ...[1, 2, 3].map(seat => {
+  // Своя белка видна только во время реакции, поверх поля, рядом с кнопкой.
+  const preview = new THREE.Scene();
+  const previewCamera = new THREE.OrthographicCamera(0, 1, 1, 0, 0.1, 1000);
+  previewCamera.position.z = 500;
+  sunlight(preview);
+  const self = squirrel(RUST, 0);
+  self.rotation.x = 0.42;
+  self.visible = false;
+  preview.add(self);
+  const rivals = [self, ...[1, 2, 3].map(seat => {
     const animal = squirrel([null, CHESTNUT, RUST, HAZEL][seat], seat);
     // Нижние углы крайних карт веера должны оставаться выше кромки спила.
     animal.position.copy(SEATS[seat]).setY(-0.62);
@@ -365,6 +423,12 @@ export function createScene(canvas, { onCard, onLabel }) {
     const inset = parseFloat(getComputedStyle(hud).paddingTop);
     const top = (split ? inset : hud.offsetHeight) + (height <= 540 ? 25 : 32);
     const bottom = Math.min(height * 0.26, width * 0.38);
+    previewCamera.right = width;
+    previewCamera.top = height;
+    previewCamera.updateProjectionMatrix();
+    const size = Math.min(62, width * 0.125, height * 0.095);
+    self.position.set(56 + size, bottom + 12, 0);
+    self.scale.setScalar(size);
     const available = Math.max(1, height - top - bottom);
     const unit = Math.min(width / 6.45, available / 5.05);
     // На широких экранах раздвигаем боковые места и расширяем стол.
@@ -392,7 +456,7 @@ export function createScene(canvas, { onCard, onLabel }) {
     view = { width: visible * aspect, height: visible };
     layoutHand();
     rivals.forEach((animal, seat) => {
-      if (!animal) return;
+      if (!seat) return;
       const point = SEATS[seat].clone().setY(2.08).project(camera);
       const x = (point.x + 1) / 2 * width;
       const y = (1 - point.y) / 2 * height;
@@ -421,15 +485,25 @@ export function createScene(canvas, { onCard, onLabel }) {
     layoutHand();
   }
   // Палец можно вести по вееру: играет та карта, на которой его отпустили.
-  canvas.addEventListener('pointerdown', event => event.isPrimary && hover(cardAt(event)));
+  let pressed = null;
+  canvas.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button) return;
+    const card = cardAt(event);
+    pressed = card ? event.pointerId : null;
+    hover(card);
+  });
   canvas.addEventListener('pointermove', event => event.isPrimary && hover(cardAt(event)));
   canvas.addEventListener('pointerup', event => {
-    if (!event.isPrimary || event.button) return;
+    if (!event.isPrimary || event.button || pressed !== event.pointerId) return;
+    pressed = null;
     const card = cardAt(event);
     if (event.pointerType !== 'mouse') hover(null);
     if (card) onCard(card);
   });
-  for (const type of ['pointerleave', 'pointercancel']) canvas.addEventListener(type, () => hover(null));
+  for (const type of ['pointerleave', 'pointercancel']) canvas.addEventListener(type, () => {
+    pressed = null;
+    hover(null);
+  });
 
   // ---------- Анимация ----------
   function animateWag() {
@@ -457,28 +531,39 @@ export function createScene(canvas, { onCard, onLabel }) {
       if (mesh.scale.x < 0.12) { mesh.removeFromParent(); leaving.delete(mesh); }
     }
     rivals.forEach((animal, seat) => {
-      if (!animal?.visible) return;
-      const { tail, body, head, eyes } = animal.userData;
-      const t = reducedMotion ? 0 : now + seat * 1.7;
-      const active = turn === seat ? 1 : 0;
-      body.scale.y = 1 + Math.sin(t * 2.2) * 0.012;
-      tail.rotation.z = Math.sin(t * 1.3) * 0.06;
-      head.rotation.z = Math.sin(t * 0.9) * 0.02 + active * Math.sin(t * 2) * 0.025;
-      head.rotation.x = THREE.MathUtils.lerp(head.rotation.x, -0.57 + active * 0.1, k);
-      eyes.scale.y = 1 - 0.92 * Math.max(0, 1 - Math.abs(t % 4.3 - 4.17) / 0.11);
+      if (!animal.visible) return;
+      const finished = animateSquirrel(animal, seat, now, delta, turn === seat, reducedMotion);
+      if (finished) {
+        if (seat) onReaction(seat, false);
+        else self.visible = false;
+      }
     });
     animateWag();
     renderer.clear();
     renderer.render(world, camera);
     renderer.clearDepth();
     renderer.render(handScene, handCamera);
+    if (self.visible) {
+      renderer.clearDepth();
+      renderer.render(preview, previewCamera);
+    }
   });
 
   return {
+    react(seat, event) {
+      const animal = rivals[seat];
+      if (!startReaction(animal, event, now)) return;
+      if (seat) onReaction(seat, true);
+      else self.visible = true;
+    },
     setSeats(seats) {
       rivals.forEach((animal, seat) => {
-        if (!animal) return;
+        if (!seat) return;
         const count = seats[seat]?.cards ?? 0;
+        if (!seats[seat] && animal.visible) {
+          clearReaction(animal);
+          onReaction(seat, false);
+        }
         animal.visible = !!seats[seat];
         if (animal.userData.count !== count) {
           animal.userData.count = count;

@@ -18,6 +18,14 @@ interface WebAppDeps {
 
 const INIT_DATA_MAX_AGE_SEC = 24 * 60 * 60;
 const MAX_BODY_LENGTH = 1000;
+const EMOTE_COOLDOWN_MS = 900;
+const EMOTE_DELIVERY_MS = 15000;
+interface Emote {
+    kind: 'mock' | 'laugh' | 'toss' | 'cryBaby';
+    started: number;
+}
+// Только последняя реакция каждого участника. В сохранение партии они не попадают.
+const emotes = new WeakMap<BelkaGame, Map<number, Emote>>();
 
 // Проверка подписи Telegram: https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
 export function verifyInitData(initData: string, token: string): { userId: number; startParam: string | null } | null {
@@ -48,6 +56,8 @@ export function tableView({ game, locale }: Table, userId: number) {
         ? [state.teams.team1, state.teams.team2]
         : [state.teams.team2, state.teams.team1];
     const table = (cards: typeof state.tableCards) => cards.map(({ playerId, card }) => ({ seat: seatOf(playerId), card: cardId(card) }));
+    const now = Date.now();
+    const reactions = emotes.get(game);
     return {
         locale,
         active: state.isActive,
@@ -57,9 +67,13 @@ export function tableView({ game, locale }: Table, userId: number) {
         turn: state.isActive ? (state.currentPlayerIndex - me + 4) % 4 : null,
         seats: [0, 1, 2, 3].map(seat => {
             const player = state.players[(me + seat) % 4];
+            const reaction = player && reactions?.get(player.id);
             // Масти игроков становятся известны только после первого раунда, как и в текстовом режиме.
             return player ? {
                 name: player.username,
+                emote: reaction && now - reaction.started < EMOTE_DELIVERY_MS ? {
+                    kind: reaction.kind, id: reaction.started
+                } : undefined,
                 cards: player.cards.length,
                 suit: state.currentRound > 1 ? state.playerSuitMap.get(player.id) ?? null : null
             } : null;
@@ -80,6 +94,7 @@ function loadAssets() {
         ['/', path.join(frontend, 'index.html'), 'text/html; charset=utf-8', 'no-cache'],
         ['/main.js', path.join(frontend, 'main.js'), js, 'no-cache'],
         ['/scene.js', path.join(frontend, 'scene.js'), js, 'no-cache'],
+        ['/emotes.js', path.join(frontend, 'emotes.js'), js, 'no-cache'],
         ['/vendor/three.module.js', path.join(three, 'three.module.js'), js, 'public, max-age=86400'],
         ['/vendor/three.core.js', path.join(three, 'three.core.js'), js, 'public, max-age=86400']
     ];
@@ -114,7 +129,7 @@ export function createWebApp({ token, findTable, play }: WebAppDeps): http.Serve
             res.end(asset.body);
             return;
         }
-        if (route !== 'GET /api/state' && route !== 'POST /api/move') return send(404, { error: 'not_found' });
+        if (!['GET /api/state', 'POST /api/move', 'POST /api/emote'].includes(route)) return send(404, { error: 'not_found' });
 
         const auth = verifyInitData((req.headers.authorization || '').replace(/^tma /, ''), token);
         if (!auth) return send(401, { error: 'auth' });
@@ -122,7 +137,25 @@ export function createWebApp({ token, findTable, play }: WebAppDeps): http.Serve
         if (!table) return send(404, { error: 'no_table' });
         if (route === 'GET /api/state') return send(200, { view: tableView(table, auth.userId) });
 
-        const card = (await readBody(req))?.card;
+        const body = await readBody(req);
+        if (route === 'POST /api/emote') {
+            const kind = body?.kind;
+            if (kind !== 'mock' && kind !== 'laugh' && kind !== 'toss' && kind !== 'cryBaby') return send(400, { error: 'bad_request' });
+            const { players } = table.game.getGameState();
+            if (!players.some(player => player.id === auth.userId)) return send(403, { error: 'no_table' });
+            const active = emotes.get(table.game) ?? new Map<number, Emote>();
+            const started = Date.now();
+            for (const [id, event] of active) {
+                if (started - event.started >= EMOTE_DELIVERY_MS) active.delete(id);
+            }
+            const previous = active.get(auth.userId);
+            const cooldown = previous?.kind === kind ? { mock: 2000, laugh: 2600, toss: 1750, cryBaby: 2500 }[previous.kind] : EMOTE_COOLDOWN_MS;
+            if (previous && started - previous.started < cooldown) return send(429, { error: 'cooldown' });
+            active.set(auth.userId, { kind, started });
+            emotes.set(table.game, active);
+            return send(200, { ok: true, id: started });
+        }
+        const card = body?.card;
         if (typeof card !== 'string') return send(400, { error: 'bad_request' });
         const result = await play(table, auth.userId, card);
         send(200, { ok: result.success, message: result.success ? undefined : result.message, view: tableView(table, auth.userId) });
