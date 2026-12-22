@@ -149,7 +149,7 @@ export function createWebApp({ token, findTable, play }: WebAppDeps): http.Serve
                 if (started - event.started >= EMOTE_DELIVERY_MS) active.delete(id);
             }
             const previous = active.get(auth.userId);
-            const cooldown = previous?.kind === kind ? { mock: 2000, laugh: 2600, toss: 1750, cryBaby: 2500 }[previous.kind] : EMOTE_COOLDOWN_MS;
+            const cooldown = previous && previous.kind === kind ? { mock: 2000, laugh: 2600, toss: 1750, cryBaby: 2500 }[previous.kind] : EMOTE_COOLDOWN_MS;
             if (previous && started - previous.started < cooldown) return send(429, { error: 'cooldown' });
             active.set(auth.userId, { kind, started });
             emotes.set(table.game, active);
