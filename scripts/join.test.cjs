@@ -41,6 +41,7 @@ function harness(locale, { actualChatId = -1, send } = {}) {
         './game/BelkaGame': { BelkaGame }, './services/StatsService': { StatsService: class {} },
         './services/ChatManager': { chatManager: { getActualChatId: () => actualChatId } },
         './services/LocaleService': { LocaleService: class { async get() { return locale; } } },
+        './services/GameCoordinator': require('../dist/services/GameCoordinator'),
         './i18n': i18n, './i18n/titles': require('../dist/i18n/titles'),
         './services/OutgoingQueue': { ...outgoing, OutgoingQueue: class extends outgoing.OutgoingQueue {
             constructor() { super({ now: () => now, sleep: async ms => { now += ms; } }); }
@@ -130,6 +131,7 @@ for (const locale of ['ru', 'kk']) {
         assert.equal(app.calls.length, 1, 'existing queue remains FIFO while first delivery is pending');
         held.resolve();
         await Promise.all([second, third]);
+        await tick(); // State handlers no longer await Telegram delivery.
         assert.deepEqual(app.calls.map(payload => payload.text), [expected(locale, 2), expected(locale, 3)]);
         assert.equal(game.getGameState().isActive, false);
     });
@@ -158,7 +160,8 @@ for (const locale of ['ru', 'kk']) {
         assert.deepEqual(state.players.map(p => p.id), [1, 2, 3, 4]);
         assert.ok(state.players.every(p => p.cards.length === 8));
         assert.equal(app.calls.length, 3);
-        assert.deepEqual(app.queries, []);
+        assert.equal(app.queries.length, 1, 'new rematch is persisted before its first move');
+        assert.equal(JSON.parse(app.queries[0][1][1]).gameMode, 'walka');
     });
 
     test(`/join ${locale}: failed engine admission keeps the existing error, list and waiting responses`, async () => {

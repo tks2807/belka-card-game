@@ -23,7 +23,7 @@ function savedGame(chatId = -1) {
     game.startGame();
     return { chat_id: String(chatId), game_state: JSON.parse(JSON.stringify(game.getSerializableState())) };
 }
-function boot({ enabled = true, rows = [savedGame()], launchError, listenError, locale = async () => 'ru', outgoingClock, send } = {}) {
+function boot({ enabled = true, rows = [savedGame()], launchError, listenError, locale = async () => 'ru', outgoingClock, send, query, mappings = new Map(), timers, api } = {}) {
     const database = deferred();
     const restoration = deferred();
     const events = [];
@@ -35,6 +35,7 @@ function boot({ enabled = true, rows = [savedGame()], launchError, listenError, 
     let webOptions;
     const telegram = new (require('telegraf').Telegram)('offline');
     telegram.callApi = async (method, payload) => {
+        if (api) { const result = api(method, payload); if (result !== undefined) return result; }
         if (method === 'getMe') return { username: 'offline_test' };
         if (send && method.startsWith('send')) return send(method, payload);
         return { message_id: 1 };
@@ -42,7 +43,7 @@ function boot({ enabled = true, rows = [savedGame()], launchError, listenError, 
     const middleware = [];
     const bot = {
         telegram,
-        use(fn) { middleware.push(fn); }, catch() {}, command() {}, action() {}, hears() {}, start() {}, help() {},
+        use(fn) { middleware.push(fn); }, catch(handler) { handlers.set('catch', handler); }, command(name, handler) { handlers.set(name, handler); }, action(trigger, handler) { handlers.set(String(trigger), handler); }, hears() {}, start() {}, help() {},
         on(event, handler) { handlers.set(event, handler); },
         launch(onLaunch) {
             events.push('polling');
@@ -64,14 +65,15 @@ function boot({ enabled = true, rows = [savedGame()], launchError, listenError, 
             await restoration.promise;
             return { rows };
         }
-        return { rows: [] };
+        return query ? query(sql, params) : { rows: [] };
     } };
     const modules = {
         telegraf: { Telegraf: function () { return bot; }, Markup: require('telegraf').Markup },
         dotenv: { config() {} }, 'telegraf/filters': { message: type => type },
         './game/BelkaGame': { BelkaGame }, './services/StatsService': { StatsService: class {} },
-        './services/ChatManager': { chatManager: { getActualChatId: id => id } },
-        './services/LocaleService': { LocaleService: class { get(chatId) { return locale(chatId); } } },
+        './services/ChatManager': { chatManager: { getActualChatId: id => mappings.get(id) ?? id, addMapping: (oldId, newId) => mappings.set(oldId, newId) } },
+        './services/LocaleService': { LocaleService: class { get(chatId) { return locale(chatId); } async migrate() {} async set() {} } },
+        './services/GameCoordinator': require('../dist/services/GameCoordinator'),
         './i18n': i18n, './i18n/titles': titles,
         './services/OutgoingQueue': { ...require('../dist/services/OutgoingQueue'),
             OutgoingQueue: class extends require('../dist/services/OutgoingQueue').OutgoingQueue {
@@ -86,9 +88,9 @@ function boot({ enabled = true, rows = [savedGame()], launchError, listenError, 
         require(name) { assert.ok(Object.hasOwn(modules, name), `unexpected app import: ${name}`); return modules[name]; },
         exports: {}, console: { log() {}, error: (...args) => errors.push(args) },
         process: { env: { MINI_APP_ENABLED: String(enabled), BOT_TOKEN: 'offline-test' }, once() {}, exit: code => exits.push(code) },
-        setTimeout() { throw new Error('unexpected timer during startup'); }, clearTimeout() {}
+        setTimeout(fn, ms) { if (timers) { timers.push({ fn, ms }); return 1; } throw new Error('unexpected timer during startup'); }, clearTimeout() {}
     };
-    vm.runInNewContext(compiled + '\nthis.state = { games, playerCardsInPrivateChat, emojiStores, getEmojiByCard, getCardByEmoji, applyMove, announceMove, makeAutoMoveLocalized };', sandbox);
+    vm.runInNewContext(compiled + '\nthis.state = { games, playerCardsInPrivateChat, emojiStores, getEmojiByCard, getCardByEmoji, applyMove, announceMove, makeAutoMoveLocalized, coordinator, saveGameState, deleteGameState };', sandbox);
     return { database, restoration, events, queries, errors, exits, handlers, bot, middleware, state: sandbox.state,
         web: () => webOptions, rows, launch, process: sandbox.process };
 }
@@ -464,4 +466,252 @@ test('failed restoration query fails closed and never changes saved rows', async
     assert.ok(app.errors.some(args => args.includes(failure)));
     assert.equal(JSON.stringify(app.rows), before);
     assert.ok(app.queries.every(([sql]) => sql.startsWith('SELECT')));
+});
+
+test('rematch waits for old final-move ELO and records old match exactly once', async () => {
+    const deliveries = [];
+    const app = boot({ outgoingClock: instantClock(), send: async (_, payload) => { deliveries.push(payload.text); return { message_id: 0 }; } });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1), state = game.state;
+    const card = (rank, value) => ({ suit: '♠', rank, value });
+    state.players.forEach(p => { p.cards = []; });
+    state.players[3].cards = [card('Q', 3)];
+    state.tableCards = ['A', 'K', '10'].map((rank, index) => ({ playerId: index + 1, card: card(rank, [11, 4, 10][index]) }));
+    state.currentPlayerIndex = 3; state.currentRound = 8; state.trump = '♣';
+    state.teams.team1.eyes = 11;
+    state.teams.team1.score = 80; state.teams.team1.tricks = 5;
+    state.teams.team2.score = 12; state.teams.team2.tricks = 2;
+    const elo = deferred(); let ratings = 0, stats = 0, starts = 0; const statRows = [];
+    game.statsService.updateTeamRatings = async () => {
+        ratings++; await elo.promise;
+        return new Map(state.players.map(p => [p.id, { oldElo: 1000, newElo: 1010, delta: 10, gamesPlayed: 1 }]));
+    };
+    game.statsService.updatePlayerStats = async (...args) => { stats++; statRows.push(args); };
+    const start = game.startGame.bind(game);
+    game.startGame = (...args) => { starts++; return start(...args); };
+    const move = app.web().play({ chatId: -1, game, locale: 'ru' }, 4, '♠Q');
+    await tick();
+    assert.equal(ratings, 1);
+    const rematch = app.handlers.get('rematch')({ chat: { id: -1 }, from: { id: 1 }, reply: async () => ({ message_id: 0 }) });
+    await tick();
+    assert.equal(starts, 0, 'rematch must not restart while old match awaits ELO');
+    elo.resolve(); const finished = await move; await rematch; await tick();
+    assert.equal(deliveries.filter(text => text === finished.roundResults).length, 1, 'old-match immutable final result survives rematch exactly once');
+    assert.equal(starts, 1); assert.equal(ratings, 1); assert.equal(stats, 4);
+    assert.deepEqual(statRows.map(row => [row[0], row[2], row[3], row[7], row[9]]), [
+        [1, true, 108, -1, 8], [3, true, 108, -1, 8],
+        [2, false, 12, -1, 8], [4, false, 12, -1, 8]
+    ], 'stats contain old match totals/round/chat, never rematch zeroes');
+    assert.equal(game.getGameState().isActive, true);
+    assert.equal(game.getGameState().teams.team1.eyes, 0);
+});
+
+
+test('migration waits for old chat state work before publishing its new canonical identity', async () => {
+    const mappings = new Map(), app = boot({ mappings });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const held = deferred();
+    const work = app.state.coordinator.run(-1, () => held.promise);
+    await tick();
+    const migration = app.handlers.get('catch')({ description: 'migrate to chat id -100' }, { chat: { id: -1 } });
+    await tick();
+    assert.equal(mappings.has(-1), false, 'mapping must not move ownership before in-flight work finishes');
+    assert.equal(app.state.games.has(-1), true);
+    held.resolve(); await work; await migration;
+    assert.equal(mappings.get(-1), -100);
+    assert.equal(app.state.games.has(-1), false);
+    assert.equal(app.state.games.get(-100).getGameState().players[0].chatId, -100);
+});
+
+
+function instantClock() { let now = 0; return { now: () => now, sleep: async ms => { now += ms; } }; }
+function finalTrick(game, eggs = false) {
+    const state = game.state;
+    const card = (rank, value) => ({ suit: '♠', rank, value });
+    state.players.forEach(p => { p.cards = []; });
+    state.players[3].cards = [card('Q', 3)];
+    state.tableCards = ['A', 'K', '10'].map((rank, index) => ({ playerId: index + 1, card: card(rank, [11, 4, 10][index]) }));
+    state.currentPlayerIndex = 3; state.currentRound = 8; state.trump = '♣';
+    state.teams.team1.eyes = eggs ? 0 : 11;
+    state.teams.team1.score = eggs ? 32 : 80; state.teams.team1.tricks = 4;
+    state.teams.team2.score = eggs ? 60 : 12; state.teams.team2.tricks = 3;
+    return state;
+}
+
+for (const transport of ['text', 'mini']) {
+    test(`${transport} queued move validates its card and turn AFTER eggs stats and real redeal`, async () => {
+        const app = boot({ outgoingClock: instantClock() });
+        app.database.resolve(); app.restoration.resolve(); await tick();
+        const game = app.state.games.get(-1), state = finalTrick(game, true);
+        const held = deferred(); let stats = 0, calls = 0;
+        game.statsService.updatePlayerStats = async () => { if (++stats === 1) await held.promise; };
+        const move = game.makeMove.bind(game);
+        game.makeMove = (...args) => { calls++; return move(...args); };
+        const first = app.web().play({ chatId: -1, game, locale: 'ru' }, 4, '♠Q');
+        await tick(); assert.equal(stats, 1);
+        // Force a deterministic new hand after the REAL deal/sort, with old card absent.
+        const deal = game.dealCards.bind(game);
+        game.dealCards = () => { deal(); state.players[3].cards = [{ suit: '♥', rank: '7', value: 7 }]; };
+        let done = false;
+        const second = transport === 'mini'
+            ? app.web().play({ chatId: -1, game, locale: 'ru' }, 4, '♠Q')
+            : [...app.handlers].find(([key]) => Array.isArray(key))[1]({ chat: { id: -1 }, from: { id: 4 }, message: { text: '♠Q' }, reply: async () => ({ message_id: 0 }) });
+        second.then(() => { done = true; }); await tick();
+        assert.equal(done, false); assert.equal(calls, 1);
+        held.resolve(); await first; const result = await second;
+        if (transport === 'mini') assert.equal(result.success, false);
+        assert.equal(calls, 1, 'stale old hand selection must never enter engine after redeal');
+        assert.equal(stats, 4); assert.equal(state.eggsTiebreaker, true);
+        assert.deepEqual(state.players[3].cards.map(c => `${c.suit}${c.rank}`), ['♥7']);
+    });
+}
+
+test('real persistence captures deep JSON synchronously and cannot resurrect after ordered delete', async () => {
+    const held = deferred(), writes = []; let stored;
+    const app = boot({ rows: [], query: async (sql, params) => {
+        writes.push([sql, params]);
+        if (writes.length === 1) await held.promise;
+        if (sql.includes('INSERT INTO')) stored = JSON.parse(params[1]); else stored = undefined;
+        return { rows: [] };
+    } });
+    const game = new BelkaGame(-1); game.addPlayer({ id: 1, username: 'old', chatId: -1 });
+    const old = app.state.saveGameState(-1, game);
+    game.state.players[0].username = 'new';
+    const newer = app.state.saveGameState(-1, game);
+    game.state.players[0].username = 'mutated after scheduling';
+    const remove = app.state.deleteGameState(-1);
+    await tick(); assert.equal(writes.length, 1);
+    assert.equal(JSON.parse(writes[0][1][1]).players[0].username, 'old');
+    held.resolve(); await Promise.all([old, newer, remove]);
+    assert.equal(writes.length, 3);
+    assert.equal(JSON.parse(writes[1][1][1]).players[0].username, 'new');
+    assert.match(writes[2][0], /DELETE/); assert.equal(stored, undefined);
+});
+
+for (const name of ['join', 'startbelka', 'startwalka', 'rematch', 'giveup', 'clearbot', 'swap', 'swapcancel', 'state', 'lasttrick']) {
+    test(`registered /${name} waits for canonical chat lock without blocking another chat`, async () => {
+        const mappings = new Map([[-9, -1]]);
+        const app = boot({ mappings, outgoingClock: instantClock() });
+        app.database.resolve(); app.restoration.resolve(); await tick();
+        const held = deferred();
+        const first = app.state.coordinator.run(-1, () => held.promise);
+        await tick(); let done = false;
+        const action = app.handlers.get(name)({ chat: { id: -9 }, from: { id: 1, username: 'p1' }, reply: async () => ({ message_id: 0 }) });
+        action.then(() => { done = true; }); await tick(); assert.equal(done, false);
+        let other = false; await app.state.coordinator.run(-2, () => { other = true; });
+        assert.equal(other, true);
+        held.resolve(); await first; await action;
+        assert.equal(done, true); assert.deepEqual(app.errors, []);
+    });
+}
+
+test('a hung command reply leaves the real next MiniApp move unblocked and runs outside ownership', async () => {
+    const hung = deferred(), app = boot({ outgoingClock: instantClock() });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1), player = game.state.players[0], card = player.cards[0];
+    let sending = false;
+    await app.handlers.get('join')({ chat: { id: -1 }, from: { id: 1 }, reply: () => {
+        assert.equal(app.state.coordinator.owns(-1), false); sending = true; return hung.promise;
+    } });
+    assert.equal(sending, true);
+    const result = await app.web().play({ chatId: -1, game, locale: 'ru' }, 1, `${card.suit}${card.rank}`);
+    assert.equal(result.success, true); hung.resolve({ message_id: 0 });
+});
+
+test('endGame exception releases actual handler lock for clearbot', async () => {
+    const app = boot({ outgoingClock: instantClock() });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1); finalTrick(game);
+    const failure = new Error('ELO offline');
+    // endGame itself normally catches rating errors; force an outer engine failure.
+    game.endGame = async () => { throw failure; };
+    await assert.rejects(app.web().play({ chatId: -1, game, locale: 'ru' }, 4, '♠Q'), error => error === failure);
+    await app.handlers.get('clearbot')({ chat: { id: -1 }, from: { id: 1 }, reply: async () => ({ message_id: 0 }) });
+    assert.equal(app.state.games.has(-1), false);
+});
+
+test('lasttrick keeps deletion scheduling after delivery outside the game lock', async () => {
+    const timers = [], app = boot({ timers });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    await app.handlers.get('lasttrick')({ chat: { id: -1 }, from: { id: 1 }, reply: async () => ({ message_id: 42 }) });
+    await tick();
+    assert.equal(timers.length, 1); assert.equal(timers[0].ms, 3000);
+    assert.deepEqual(app.errors, []);
+});
+
+
+test('language callback stages even command-menu API outside ownership without waiting for it', async () => {
+    const hung = deferred(); let inside, settled = false;
+    const app = boot({ api: (method, payload) => {
+        if (method === 'setMyCommands' && payload.scope) {
+            inside = app.state.coordinator.owns(-1); return hung.promise;
+        }
+    } });
+    const language = [...app.handlers].find(([key]) => String(key).includes('language:'))[1];
+    const action = language({ chat: { id: -1 }, match: ['', 'kk'], answerCbQuery: async () => {}, editMessageText: async () => {} });
+    action.then(() => { settled = true; }); await tick();
+    assert.equal(inside, false); assert.equal(settled, true);
+    hung.resolve(true); await action;
+});
+
+
+for (const transport of ['text', 'mini', 'auto']) {
+    test(`${transport} real transport attempts are outside state ownership`, async () => {
+        let sends = 0;
+        const app = boot({ outgoingClock: instantClock(), send: async () => {
+            assert.equal(app.state.coordinator.owns(-1), false); sends++; return { message_id: 0 };
+        } });
+        app.database.resolve(); app.restoration.resolve(); await tick();
+        const game = app.state.games.get(-1), player = game.state.players[0], card = player.cards[0];
+        if (transport === 'auto') await app.state.makeAutoMoveLocalized(-1, player.id);
+        else if (transport === 'mini') await app.web().play({ chatId: -1, game, locale: 'ru' }, player.id, `${card.suit}${card.rank}`);
+        else await [...app.handlers].find(([key]) => Array.isArray(key))[1]({
+            chat: { id: -1 }, from: { id: player.id }, message: { text: `${card.suit}${card.rank}` },
+            reply: (text, extra) => app.bot.telegram.sendMessage(-1, text, extra)
+        });
+        await tick(); assert.ok(sends > 0); assert.equal(game.state.currentPlayerIndex, 1);
+        assert.deepEqual(app.errors, []);
+    });
+}
+
+test('entrypoint persistence logs a rejected save and the next save/delete still complete', async () => {
+    let writes = 0;
+    const app = boot({ rows: [], query: async () => { if (++writes === 1) throw new Error('offline write'); return { rows: [] }; } });
+    const game = new BelkaGame(-1);
+    const first = app.state.saveGameState(-1, game);
+    const next = app.state.saveGameState(-1, game);
+    const remove = app.state.deleteGameState(-1);
+    await Promise.all([first, next, remove]);
+    assert.equal(writes, 3);
+    assert.equal(app.errors.length, 1);
+    assert.match(String(app.errors[0][1]), /offline write/);
+});
+
+
+test('canonical auto-move waits for state lock and rechecks the current turn inside it', async () => {
+    const app = boot({ mappings: new Map([[-9, -1]]), outgoingClock: instantClock() });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1), held = deferred(); let moves = 0;
+    const make = game.makeMove.bind(game); game.makeMove = (...args) => { moves++; return make(...args); };
+    const first = app.state.coordinator.run(-1, async () => { await held.promise; game.state.currentPlayerIndex = 1; });
+    await tick(); const auto = app.state.makeAutoMoveLocalized(-9, 1);
+    await tick(); assert.equal(moves, 0);
+    held.resolve(); await first; await auto;
+    assert.equal(moves, 0, 'timer for previous player becomes a no-op after queued turn change');
+});
+
+test('real swap seat changes are serialized with a queued start and cannot edit the started match', async () => {
+    const app = boot({ outgoingClock: instantClock() });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1); game.state.isActive = false;
+    const context = id => ({ chat: { id: -1 }, from: { id, username: `p${id}` }, reply: async () => ({ message_id: 0 }) });
+    await app.handlers.get('swap')(context(1));
+    const swap = app.handlers.get('swap')(context(2));
+    const start = app.handlers.get('startbelka')(context(1));
+    await Promise.all([swap, start]);
+    assert.deepEqual(game.state.players.map(p => p.id), [2, 1, 3, 4]);
+    assert.equal(game.state.isActive, true);
+    await app.handlers.get('swap')(context(3));
+    assert.deepEqual(game.state.players.map(p => p.id), [2, 1, 3, 4]);
+    assert.deepEqual(app.errors, []);
 });

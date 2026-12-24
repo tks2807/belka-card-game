@@ -1296,6 +1296,11 @@ export class BelkaGame {
         return eloSummary + this.getMatchHistorySummary(winningTeam, isGolden);
     }
 
+    public migrateChatId(chatId: number): void {
+        this.state.chatId = chatId;
+        this.state.players.forEach(player => { player.chatId = chatId; });
+    }
+
     public getGameState(): Omit<ExtendedGameState, 'giveUpVotes'> {
         // Возвращаем состояние игры без внутренних полей
         const { giveUpVotes, ...gameState } = this.state;
