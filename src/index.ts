@@ -818,13 +818,14 @@ bot.command('join', async (ctx) => {
             }
         }
         
+        let confirmation: string | undefined;
         if (!game) {
             game = new BelkaGame(actualChatId, await localeService.get(actualChatId));
             games.set(actualChatId, game);
             // Добавляем пользователя в игру
             const success = game.addPlayer({ id: userId, username, chatId: actualChatId });
             if (success) {
-                await safeSendMessage(ctx, localize('lobby.created'));
+                confirmation = localize('lobby.created');
             } else {
                 await safeSendMessage(ctx, localize('lobby.joinError'));
             }
@@ -856,12 +857,7 @@ bot.command('join', async (ctx) => {
             const success = game.addPlayer({ id: userId, username, chatId: actualChatId });
             
             if (success) {
-                await safeSendMessage(ctx, localize('lobby.joined'));
-                
-                // Если это 4-й игрок, сообщаем о готовности начать игру
-                if (gameState.players.length === 4) {
-                    await safeSendMessage(ctx, localize('lobby.ready'));
-                }
+                confirmation = localize('lobby.joined');
             } else {
                 await safeSendMessage(ctx, localize('lobby.joinError'));
             }
@@ -873,11 +869,14 @@ bot.command('join', async (ctx) => {
           playersList += `${index + 1}. ${player.username}\n`;
         });
 
-        await safeSendMessage(ctx, playersList);
-        if (gameState.players.length === 4) {
-          await safeSendMessage(ctx, localize('lobby.chooseMode'));
+        const status = gameState.players.length === 4
+          ? localize('lobby.chooseMode')
+          : localize('lobby.waiting', { 0: gameState.players.length });
+        if (confirmation !== undefined) {
+          await safeSendMessage(ctx, [confirmation, playersList, status].join('\n\n'));
         } else {
-          await safeSendMessage(ctx, localize('lobby.waiting', { 0: gameState.players.length }));
+          await safeSendMessage(ctx, playersList);
+          await safeSendMessage(ctx, status);
         }
     } catch (error) {
         console.error('Ошибка в команде /join:', error);
