@@ -6,6 +6,7 @@ import { Player, CardSuit, Card, TableCard, GameState, CardRank, MoveResult } fr
 import { StatsService } from './services/StatsService';
 import { chatManager } from './services/ChatManager';
 import { LocaleService } from './services/LocaleService';
+import { OutgoingQueue, installOutgoingQueue } from './services/OutgoingQueue';
 import { Locale, t, translate, localize, withLocale, currentLocale, metadataText, seasonName } from './i18n';
 import { titleName, normalizeTitle } from './i18n/titles';
 import { createWebApp } from './webapp';
@@ -73,10 +74,6 @@ const httpOptions = {
 const databaseReady = setupDatabase()
   .then(() => {
     console.log('Database initialized successfully');
-  })
-  .catch((err) => {
-    console.error('Error initializing database:', err);
-    process.exit(1);
   });
 
 // Инициализируем бота с дополнительными настройками
@@ -94,6 +91,9 @@ const bot = new Telegraf(process.env['BOT_TOKEN'] || '', {
   // Добавляем обработку супергрупп
   handleSupergroups: true
 });
+
+const outgoingQueue = new OutgoingQueue();
+installOutgoingQueue(bot, outgoingQueue);
 
 // All handlers and helpers inherit the locale of the source chat, not the user.
 bot.use(async (ctx, next) => {
@@ -288,6 +288,7 @@ bot.catch(async (err, ctx) => {
 
 // Хранилище игр
 const games = new Map<number, BelkaGame>();
+const latestAnnouncement = new WeakMap<BelkaGame, object>();
 
 // === State persistence helpers (#6) ===
 async function saveGameState(chatId: number, game: BelkaGame): Promise<void> {
@@ -317,18 +318,25 @@ async function loadSavedGames(): Promise<void> {
         for (const row of result.rows) {
             const chatId = Number(row.chat_id);
             const data = row.game_state;
-            if (!data || !data.isActive) {
-                await deleteGameState(chatId);
+            if (!data || typeof data.isActive !== 'boolean') {
+                throw new Error(`[PERSIST] Invalid saved game for chat ${chatId}`);
+            }
+            if (!data.isActive) {
                 continue;
             }
             const game = new BelkaGame(chatId, await localeService.get(chatId));
             game.restoreFromSerializedState(data);
             games.set(chatId, game);
+            initEmojiMapForDeal(chatId);
+            game.getGameState().players.forEach(player => {
+                playerCardsInPrivateChat.set(player.id, { cards: [...player.cards], gameId: chatId });
+            });
             console.log(`[PERSIST] Restored game for chat ${chatId}`);
         }
         console.log(`[PERSIST] Loaded ${result.rows.length} saved game(s)`);
     } catch (err) {
         console.error('[PERSIST] Error loading saved games:', err);
+        throw err;
     }
 }
 
@@ -382,6 +390,8 @@ function clearEmojiStore(chatId: number) {
 }
 
 function initEmojiMapForDeal(chatId: number) {
+  const game = games.get(chatId);
+  if (game) latestAnnouncement.delete(game);
   const shuffled = shuffleArray(EMOJI_TOKENS);
   const store: EmojiStore = { e2c: new Map(), c2e: new Map() };
 
@@ -1350,27 +1360,10 @@ async function makeAutoMoveLocalized(chatId: number, playerId: number) {
     if (result.success) {
       // Отправляем уведомление об автоматическом ходе
       const autoMessage = localize('timer.autoMove', { 0: currentPlayer.username, 1: selectedCard.suit, 2: selectedCard.rank });
-      await bot.telegram.sendMessage(chatId, autoMessage);
-      
-      // Обрабатываем результат как обычно
-      if (result.isRoundComplete && result.roundSummary) {
-        // Чуть подождём и удалим предыдущие сообщения о ходе
-        scheduleClearTrackedMoveMessages(chatId, 1500);
-        const sent = await bot.telegram.sendMessage(chatId, result.roundSummary, {
-          parse_mode: 'HTML',
-          reply_markup: gameKeyboard(chatId)
-        });
-        // Тречим сводку раунда, если это ещё не финальные результаты всего раунда
-        if (!result.isGameRoundComplete) {
-          trackMoveMessage(chatId, sent.message_id);
-        }
-        if (result.isGameRoundComplete && result.roundResults) {
-          await bot.telegram.sendMessage(chatId, result.roundResults, {
-            parse_mode: 'HTML',
-            reply_markup: gameKeyboard(chatId, true)
-          });
-        }
-      }
+      bot.telegram.sendMessage(chatId, autoMessage)
+        .catch(error => console.error('[NOTIFY] Auto-move notification failed:', error));
+      announceMove(chatId, game, result, (text, extra) => bot.telegram.sendMessage(chatId, text, extra))
+        .catch(error => console.error('[NOTIFY] Auto-move announcement failed:', error));
       
       // Устанавливаем таймер для следующего игрока (если игра ещё активна)
       const updatedStateAfterAuto = game.getGameState();
@@ -2251,37 +2244,38 @@ async function announceMove(
     chatId: number, game: BelkaGame, result: MoveResult,
     reply: (text: string, extra?: any) => Promise<{ message_id: number }>
 ): Promise<void> {
+    const version = {};
+    latestAnnouncement.set(game, version);
+    const snapshotReply = (text: string, extra?: any) => outgoingQueue.withValidity(
+        () => latestAnnouncement.get(game) === version && games.get(chatId) === game && game.getGameState().isActive,
+        () => reply(text, extra)
+    );
     // Добавляем подробное логирование
     console.log(`[LOG] isRoundComplete: ${result.isRoundComplete}`);
     console.log(`[LOG] isGameRoundComplete: ${result.isGameRoundComplete}`);
     console.log(`[LOG] roundSummary exists: ${!!result.roundSummary}`);
     console.log(`[LOG] roundResults exists: ${!!result.roundResults}`);
 
-    // Если раунд завершен, отправляем сводку
-    if (result.isRoundComplete && result.roundSummary) {
-        // Перед отправкой новой сводки удалим прошлые сообщения о ходе с небольшой задержкой
+    // Queue summary and results independently: a rejected summary must not lose results.
+    if (result.isRoundComplete) {
         scheduleClearTrackedMoveMessages(chatId, 1500);
-        console.log(`[LOG] Отправка сводки раунда: ${result.roundSummary.substring(0, 50)}...`);
-        const sent = await reply(result.roundSummary, {
-          reply_markup: gameKeyboard(chatId)
-        });
-        // Тречим сводку раунда, если это ещё не финальные результаты всего раунда
-        if (!result.isGameRoundComplete) {
-          trackMoveMessage(chatId, sent.message_id);
+        const deliveries: Promise<unknown>[] = [];
+        const deliver = async (send: () => Promise<{ message_id: number }>) => send();
+        if (result.roundSummary) {
+            deliveries.push(deliver(() => (result.roundResults ? reply : snapshotReply)(result.roundSummary!, {
+                reply_markup: gameKeyboard(chatId)
+            })).then(sent => {
+                if (!result.isGameRoundComplete && sent.message_id) trackMoveMessage(chatId, sent.message_id);
+            }));
         }
-        // Если раунд игры завершен (все карты сыграны), отправляем результаты раунда
-        if (result.isGameRoundComplete && result.roundResults) {
-            console.log(`[LOG] Отправка результатов раунда: ${result.roundResults.substring(0, 50)}...`);
-            await reply(result.roundResults, {
-              reply_markup: gameKeyboard(chatId, true)
-          });
-        } else if (result.roundResults) {
-            // Отправляем результаты раунда даже если isGameRoundComplete не установлено,
-            // но результаты есть (возможный баг)
-            console.log(`[LOG] isGameRoundComplete не установлено, но есть результаты раунда - отправляем`);
-            await reply(result.roundResults);
-        } else {
-            console.log(`[LOG] Внимание: результаты раунда не отправлены. isGameRoundComplete: ${result.isGameRoundComplete}, roundResults: ${!!result.roundResults}`);
+        if (result.roundResults) {
+            deliveries.push(deliver(() => reply(result.roundResults!, result.isGameRoundComplete ? {
+                reply_markup: gameKeyboard(chatId, true)
+            } : undefined)));
+        }
+        const outcomes = await Promise.allSettled(deliveries);
+        for (const outcome of outcomes) {
+            if (outcome.status === 'rejected') console.error('[NOTIFY] Round notification failed:', outcome.reason);
         }
 
         // Если игра ещё активна, запускаем таймер для следующего игрока
@@ -2322,10 +2316,10 @@ async function announceMove(
             setMoveTimer(chatId, newCurrentPlayer.id);
         }
 
-        const sent = await reply(moveMessage, {
+        const sent = await snapshotReply(moveMessage, {
           reply_markup: gameKeyboard(chatId)
         });
-        trackMoveMessage(chatId, sent.message_id);
+        if (sent.message_id) trackMoveMessage(chatId, sent.message_id);
     }
 }
 
@@ -2461,7 +2455,8 @@ bot.on(['sticker', 'text'], async (ctx) => {
                 return;
             }
 
-            await announceMove(actualChatId, game, result, (text, extra) => ctx.reply(text, extra));
+            announceMove(actualChatId, game, result, (text, extra) => ctx.reply(text, extra))
+                .catch(error => console.error('[NOTIFY] Move notification failed:', error));
         } else {
             // Стикер не распознан как карта
             console.log(`[LOG] Не удалось определить карту по стикеру или тексту`);
@@ -2505,32 +2500,34 @@ const webApp = miniAppEnabled ? createWebApp({
     }
 }) : undefined;
 webApp?.on('error', error => console.error('[WEBAPP] Ошибка сервера:', error));
-databaseReady.then(() => webApp?.listen(Number(process.env['PORT']) || 3000));
 
 // Запускаем бота
-databaseReady.then(() => bot.launch()).then(async () => {
-    console.log('Бот запущен!');
-    
-    // Восстанавливаем сохранённые игры (#6)
+databaseReady.then(async () => {
     await loadSavedGames();
+    webApp?.listen(Number(process.env['PORT']) || 3000);
+    return bot.launch(async () => {
+        console.log('Бот запущен!');
 
-    try {
-        // Проверяем и включаем инлайн-режим
-        const botInfo = await bot.telegram.getMe();
-        console.log(`Бот ${botInfo.username} успешно запущен!`);
-        
-        console.log(`Для активации инлайн-режима, если он еще не активирован:`);
-        console.log(`1. Откройте чат с @BotFather в Telegram`);
-        console.log(`2. Отправьте команду /mybots`);
-        console.log(`3. Выберите вашего бота @${botInfo.username}`);
-        console.log(`4. Нажмите на "Bot Settings"`);
-        console.log(`5. Нажмите на "Inline Mode"`);
-        console.log(`6. Нажмите на "Turn on" и настройте параметры инлайн-режима`);
-    } catch (err) {
-        console.error('Ошибка при получении информации о боте:', err);
-    }
+        try {
+            // Проверяем и включаем инлайн-режим
+            const botInfo = await bot.telegram.getMe();
+            console.log(`Бот ${botInfo.username} успешно запущен!`);
+
+            console.log(`Для активации инлайн-режима, если он еще не активирован:`);
+            console.log(`1. Откройте чат с @BotFather в Telegram`);
+            console.log(`2. Отправьте команду /mybots`);
+            console.log(`3. Выберите вашего бота @${botInfo.username}`);
+            console.log(`4. Нажмите на "Bot Settings"`);
+            console.log(`5. Нажмите на "Inline Mode"`);
+            console.log(`6. Нажмите на "Turn on" и настройте параметры инлайн-режима`);
+        } catch (err) {
+            console.error('Ошибка при получении информации о боте:', err);
+        }
+    });
 }).catch(err => {
     console.error('Ошибка при запуске бота:', err);
+    closeWebApp();
+    process.exitCode = 1;
 });
 
 // Добавим команду для получения инструкции по активации инлайн-режима

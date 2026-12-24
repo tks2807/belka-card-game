@@ -222,6 +222,16 @@ test('Telegram handlers: any member switches chat language, menu, commands, titl
         if (name === 'dotenv') return { config() {} };
         if (name === './db/setupDatabase') return { __esModule: true, default: async () => true };
         if (name === './services/ChatManager') return { chatManager: { getActualChatId: id => id, addMapping() {} } };
+        if (name === './services/OutgoingQueue') {
+          const service = localRequire(name);
+          // Real queue, deterministic auto-advancing time; never wait real flood-limit intervals here.
+          return { ...service, OutgoingQueue: class extends service.OutgoingQueue {
+            constructor() {
+              let now = 0;
+              super({ now: () => now, sleep: async ms => { now += ms; } });
+            }
+          } };
+        }
         return localRequire(name);
       },
       process: { env: { BOT_TOKEN: 'offline-test', USE_PROXY: 'false' }, once() {}, exit() { throw Error('Unexpected exit'); } },
