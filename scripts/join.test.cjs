@@ -18,8 +18,8 @@ function deferred() {
     const promise = new Promise(ok => { resolve = ok; });
     return { promise, resolve };
 }
-function harness(locale, { actualChatId = -1, send } = {}) {
-    const calls = [], errors = [], queries = [];
+function harness(locale, { actualChatId = -1, send, control, api, stats = {}, clock } = {}) {
+    const calls = [], errors = [], queries = [], times = [];
     let now = 0;
     const bot = new Telegraf('offline', { telegram: { webhookReply: false } });
     bot.botInfo = { id: 99, is_bot: true, username: 'offline' };
@@ -27,9 +27,11 @@ function harness(locale, { actualChatId = -1, send } = {}) {
     const action = bot.action.bind(bot);
     bot.action = (trigger, ...handlers) => action(new RegExp(trigger.source, trigger.flags), ...handlers);
     const raw = async (method, payload) => {
+        if (api) { const result = api(method, payload); if (result !== undefined) return result; }
         if (method === 'setMyCommands' || method === 'setWebhook') return true;
+        if (method === 'getUpdates' && control) return control(payload);
         assert.equal(method, 'sendMessage', 'no live API calls allowed');
-        calls.push(payload);
+        calls.push(payload); times.push(now);
         if (send) await send(payload);
         return { message_id: calls.length };
     };
@@ -38,13 +40,13 @@ function harness(locale, { actualChatId = -1, send } = {}) {
     const modules = {
         telegraf: { Telegraf: function () { return bot; }, Markup },
         dotenv: { config() {} }, 'telegraf/filters': require('telegraf/filters'),
-        './game/BelkaGame': { BelkaGame }, './services/StatsService': { StatsService: class {} },
+        './game/BelkaGame': { BelkaGame }, './services/StatsService': { StatsService: class { constructor() { Object.assign(this, stats); } } },
         './services/ChatManager': { chatManager: { getActualChatId: () => actualChatId } },
         './services/LocaleService': { LocaleService: class { async get() { return locale; } } },
         './services/GameCoordinator': require('../dist/services/GameCoordinator'),
         './i18n': i18n, './i18n/titles': require('../dist/i18n/titles'),
         './services/OutgoingQueue': { ...outgoing, OutgoingQueue: class extends outgoing.OutgoingQueue {
-            constructor() { super({ now: () => now, sleep: async ms => { now += ms; } }); }
+            constructor() { super(clock ?? { now: () => now, sleep: async ms => { now += ms; } }); }
         } },
         './webapp': { createWebApp() { throw new Error('MiniApp must stay disabled'); } },
         './db/setupDatabase': { __esModule: true, default: () => new Promise(() => {}) },
@@ -74,8 +76,66 @@ function harness(locale, { actualChatId = -1, send } = {}) {
         sandbox.games.set(actualChatId, game);
         return game;
     }
-    return { command, lobby, games: sandbox.games, calls, queries };
+    return { command, lobby, games: sandbox.games, calls, queries, bot, times };
 }
+for (const scope of ['all', 'chat']) test(`real Polling.loop: ${scope} pagination advances batches during a 26s chat cooldown`, async () => {
+    let now = 0; const sleepers = [];
+    const clock = { now: () => now, sleep: ms => new Promise(resolve => sleepers.push({ at: now + ms, resolve })) };
+    const advance = async ms => { now += ms; for (const timer of sleepers.splice(0)) { if (timer.at <= now) timer.resolve(); else sleepers.push(timer); } await tick(); };
+    let batches = 0, acknowledgements = 0, edits = 0, attempts = 0, polling;
+    const app = harness('ru', { clock, stats: { getLeaderboardAllImproved: async () => [], getLeaderboardChatImproved: async () => [] },
+        send: () => { if (++attempts === 1) throw Object.assign(new Error('cooldown'), { response: { error_code: 429, parameters: { retry_after: 26 } } }); },
+        api: method => { if (method === 'answerCallbackQuery') { acknowledgements++; return true; } if (method === 'editMessageText') { edits++; return true; } },
+        control: payload => {
+            if (payload.limit) return [];
+            if (++batches === 1) return [{ update_id: 100, callback_query: { id: 'cb', from: { id: 1, is_bot: false, first_name: 'p1' }, chat_instance: '-1', data: `leaderboard${scope}improved:5`, message: { message_id: 99, date: 0, chat: { id: -1, type: 'supergroup' }, text: 'rating' } } }];
+            polling.stop(); return [];
+        } });
+    const warm = app.bot.telegram.sendMessage(-1, 'force cooldown'); await tick();
+    const { Polling } = require(require('node:path').join(require.resolve('telegraf'), '../core/network/polling.js'));
+    polling = new Polling(app.bot.telegram, []);
+    const loop = polling.loop(update => app.bot.handleUpdate(update)); await tick();
+    assert.equal(acknowledgements, 1); assert.equal(edits, 0);
+    assert.equal(batches, 2, 'pagination delivery must not hold Polling.loop next batch');
+    await advance(25999); assert.equal(edits, 0, 'detaching must not bypass shared cooldown');
+    await advance(1); await warm; await loop; assert.equal(edits, 1);
+});
+
+for (const name of ['start', 'help', 'language', 'warmuty', 'rating', 'ratingall', 'ratingchat', 'ranks', 'myrank', 'titles', 'title', 'alltime', 'history', 'end_season']) {
+    test(`/${name} returns before queued read-only/metadata delivery without taking a game lock for stats`, async () => {
+        const held = deferred(); let reads = 0;
+        const rank = { icon: 'R', name: 'rank', nameKz: 'rank', min: 0, max: 100, description: 'rank' };
+        const stats = {
+            getLeaderboardAllImproved: async () => { reads++; return []; }, getLeaderboardChatImproved: async () => { reads++; return []; },
+            getAllRanks: () => [rank], getPlayerChatELO: async () => 1000,
+            getChatFeatures: async () => ({ titles: [], winStreak: 0, bestWinStreak: 0 }),
+            getRankByELO: () => rank, getRankProgress: () => ({}),
+            getLeaderboardAlltime: async () => [], getChampionsHistory: async () => []
+        };
+        const app = harness('ru', { stats, send: () => held.promise,
+            api: method => method === 'getMe' ? { username: 'offline' } : undefined });
+        let settled = false;
+        const command = app.command(name).then(() => { settled = true; }); await tick();
+        try {
+            assert.equal(app.calls.length, 1, 'handler reached real scheduled delivery');
+            assert.equal(settled, true, 'handler must not await the held delivery');
+            if (name.startsWith('rating')) assert.equal(reads, 1, 'statistics read is still awaited');
+        } finally { held.resolve(); await command; await tick(); }
+    });
+}
+
+test('real Polling.loop requests its next batch despite a hung outbound join reply', async()=>{
+ const {Polling}=require(require('node:path').join(require.resolve('telegraf'),'../core/network/polling.js'));
+ const hung=deferred();let batches=0,polling;
+ const update=id=>({update_id:id,message:{message_id:id,date:0,chat:{id:-1,type:'supergroup'},from:{id,is_bot:false,first_name:'p'+id},text:'/join',entities:[{offset:0,length:5,type:'bot_command'}]}});
+ const app=harness('ru',{send:()=>hung.promise,control:payload=>{if(payload.limit)return [];batches++;if(batches<=2)return [update(batches)];polling.stop();return [];}});
+ polling=new Polling(app.bot.telegram,[]);await polling.loop(update=>app.bot.handleUpdate(update));
+ assert.equal(batches,3);assert.deepEqual(app.games.get(-1).state.players.map(p=>p.id),[1,2]);assert.equal(app.calls.length,1);hung.resolve();await tick();
+});
+for(const locale of ['ru','kk'])test(`five join replies plus start are low latency in ${locale}`,async()=>{
+ const app=harness(locale);for(let id=1;id<=4;id++)await app.command('join',id);await app.command('join',1);await app.command('startbelka',1);await tick();
+ assert.equal(app.calls.length,6);assert.ok(app.times[5]<=1200,JSON.stringify(app.times));assert.equal(app.games.get(-1).state.isActive,true);
+});
 function expected(locale, count) {
     const tr = (key, params) => i18n.translate(locale, key, params);
     const list = tr('lobby.players') + Array.from({ length: count }, (_, i) => `${i + 1}. p${i + 1}\n`).join('');

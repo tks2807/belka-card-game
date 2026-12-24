@@ -700,6 +700,258 @@ test('canonical auto-move waits for state lock and rechecks the current turn ins
     assert.equal(moves, 0, 'timer for previous player becomes a no-op after queued turn change');
 });
 
+test('language callback acknowledges before a held game lock, with no mutable game validation',async()=>{
+ const app=boot({outgoingClock:instantClock()}); const held=deferred(); let ack=0,edit=0;
+ const lock=app.state.coordinator.run(-1,()=>held.promise);await tick();
+ const language=[...app.handlers].find(([key])=>String(key).includes('language:'))[1];
+ const action=language({chat:{id:-1},match:['','kk'],answerCbQuery:async()=>{ack++;},editMessageText:async()=>{edit++;}});
+ await tick();assert.equal(ack,1);assert.equal(edit,0);held.resolve();await lock;await action;await tick();assert.equal(ack,1);assert.equal(edit,1);
+});
+test('trick completion retains its history event and refreshes the same current-table message',async()=>{
+ const calls=[];const app=boot({outgoingClock:instantClock(),api:(method,payload)=>{if(/^(send|edit|delete)/.test(method)){calls.push([method,payload]);return Promise.resolve({message_id:calls.length});}}});
+ app.database.resolve();app.restoration.resolve();await tick();const game=app.state.games.get(-1);
+ await app.state.announceMove(-1,game,{success:true,isRoundComplete:false},(text,extra)=>app.bot.telegram.sendMessage(-1,text,extra));
+ game.state.tableCards=[];game.state.currentPlayerIndex=2;
+ await app.state.announceMove(-1,game,{success:true,isRoundComplete:true,roundSummary:'HISTORY'},(text,extra)=>app.bot.telegram.sendMessage(-1,text,extra));await tick();
+ assert.deepEqual(calls.map(c=>c[0]),['sendMessage','editMessageText','sendMessage']);assert.equal(calls[2][1].text,'HISTORY');assert.match(calls[1][1].text,/p3/);
+});
+for(const transport of ['text','mini','auto'])test(`${transport} actual outgoing counts: no hidden sticker-send and one update of the delivered table`,async()=>{
+ const calls=[];const app=boot({outgoingClock:instantClock(),api:(method,payload)=>{if(/^(send|edit|delete)/.test(method)){calls.push(method);return Promise.resolve({message_id:calls.length});}}});
+ app.database.resolve();app.restoration.resolve();await tick();const game=app.state.games.get(-1),p=game.state.players[0],card=p.cards[0];
+ await app.handlers.get('state')({chat:{id:-1},reply:(text,extra)=>app.bot.telegram.sendMessage(-1,text,extra)});await tick();
+ if(transport==='mini')await app.web().play({chatId:-1,game,locale:'ru'},p.id,`${card.suit}${card.rank}`);
+ else if(transport==='auto')await app.state.makeAutoMoveLocalized(-1,p.id);
+ else await [...app.handlers].find(([key])=>Array.isArray(key))[1]({chat:{id:-1},from:{id:p.id},message:{text:`${card.suit}${card.rank}`},reply:(text,extra)=>app.bot.telegram.sendMessage(-1,text,extra)});
+ await tick();assert.equal(calls.filter(m=>m==='sendMessage').length,transport==='auto'?2:1);assert.equal(calls.filter(m=>m==='editMessageText').length,1);assert.equal(calls.filter(m=>m==='sendSticker').length,0);assert.deepEqual(app.errors,[]);
+});
+test('registered start/state and move snapshots share one current table without deleting it before delivery',async()=>{
+ const calls=[];const app=boot({outgoingClock:instantClock(),api:(method,payload)=>{if(/^(send|edit|delete)/.test(method)){calls.push([method,payload]);return Promise.resolve({message_id:calls.length});}}});
+ app.database.resolve();app.restoration.resolve();await tick();const game=app.state.games.get(-1);game.state.isActive=false;
+ const ctx={chat:{id:-1},from:{id:1},reply:(text,extra)=>app.bot.telegram.sendMessage(-1,text,extra)};
+ await app.handlers.get('startbelka')(ctx);await tick();await app.handlers.get('state')(ctx);await tick();
+ const p=game.state.players[0],card=p.cards[0];await app.web().play({chatId:-1,game,locale:'ru'},p.id,`${card.suit}${card.rank}`);await tick();
+ assert.deepEqual(calls.map(c=>c[0]),['sendMessage','editMessageText','editMessageText']);assert.equal(calls[2][1].message_id,1);assert.deepEqual(app.errors,[]);
+});
+test('actual final move closes the delivered current table before delayed final history, without a turn/choose prompt', async () => {
+    const time = fakeClock(), calls = [];
+    const app = boot({ outgoingClock: time, api: (method, payload) => {
+        if (/^(send|edit|delete)/.test(method)) { calls.push([method, payload]); return Promise.resolve({ message_id: calls.length }); }
+    } });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1); finalTrick(game);
+    game.statsService.updateTeamRatings = async () => new Map(); game.statsService.updatePlayerStats = async () => {};
+    const ctx = { chat: { id: -1 }, from: { id: 4 }, reply: (text, extra) => app.bot.telegram.sendMessage(-1, text, extra) };
+    await app.state.announceMove(-1, game, { success: true }, ctx.reply); await tick();
+    assert.match(calls[0][1].text, /p4/);
+    const finished = await app.web().play({ chatId: -1, game, locale: 'ru' }, 4, '♠Q'); await tick();
+    assert.equal(game.state.isActive, false);
+    const closed = calls.find(([method]) => method === 'editMessageText');
+    assert.ok(closed, 'the accepted old table must not remain an active prompt after match completion');
+    assert.equal(closed[1].message_id, 1); assert.doesNotMatch(closed[1].text, /Сейчас ход|p4|♠/);
+    assert.deepEqual(JSON.parse(JSON.stringify(closed[1].reply_markup)), { inline_keyboard: [] });
+    assert.equal(calls.filter(([method]) => method === 'sendMessage').length, 1, 'terminal edit need not wait for final send budget');
+    await time.advance(100); await time.advance(100);
+    assert.equal(calls.filter(([method, payload]) => method === 'sendMessage' && payload.text === finished.roundSummary).length, 1);
+    assert.equal(calls.filter(([method, payload]) => method === 'sendMessage' && payload.text === finished.roundResults).length, 1);
+    assert.deepEqual(app.errors, []);
+});
+
+for (const score of [0, 1]) test(`/giveup with score ${score} does not close or reset the game on rejection/first vote`, async () => {
+    const calls = [], statuses = [], app = boot({ outgoingClock: instantClock(), api: (method, payload) => {
+        if (/^(send|edit|delete)/.test(method)) { calls.push([method, payload]); return Promise.resolve({ message_id: calls.length }); }
+    } });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1); game.state.teams.team1.score = score;
+    const giveUp = game.giveUp.bind(game);
+    game.giveUp = async id => { const result = await giveUp(id); statuses.push(result.status); return result; };
+    game.statsService.updateTeamRatings = async () => { assert.fail('unfinished surrender must not update ratings'); };
+    game.statsService.updatePlayerStats = async () => { assert.fail('unfinished surrender must not update statistics'); };
+    const before = JSON.stringify(game.getSerializableState());
+    const ctx = { chat: { id: -1 }, from: { id: 1, username: 'p1' }, reply: (text, extra) => app.bot.telegram.sendMessage(-1, text, extra) };
+    await app.handlers.get('state')(ctx); await tick();
+    await app.handlers.get('giveup')(ctx); await tick();
+    assert.deepEqual(statuses, [score === 0 ? 'no_round_points' : 'voted']);
+    assert.equal(app.state.games.get(-1), game); assert.equal(game.state.isActive, true);
+    assert.deepEqual([...game.state.giveUpVotes], score === 0 ? [] : [1]);
+    const after = game.getSerializableState(); after.giveUpVotes = [];
+    assert.equal(JSON.stringify(after), before, 'cards, turn, scores and match state are not reset');
+    assert.equal(calls.filter(([method]) => method === 'editMessageText' || method === 'deleteMessage').length, 0);
+    assert.equal(app.queries.filter(([sql]) => sql.startsWith('DELETE FROM active_games')).length, 0);
+    assert.deepEqual(app.errors, []);
+});
+
+for (const end of ['giveup', 'clearbot']) test(`/${end} closes its accepted table without leaving a choose-card prompt`, async () => {
+    const calls = [], app = boot({ outgoingClock: instantClock(), api: (method, payload) => {
+        if (/^(send|edit|delete)/.test(method)) { calls.push([method, payload]); return Promise.resolve({ message_id: calls.length }); }
+    } });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1);
+    const ratingCalls = [], statCalls = [], statuses = [];
+    game.statsService.updateTeamRatings = async (winners, losers) => {
+        ratingCalls.push([winners.map(p => p.id), losers.map(p => p.id)]);
+        return new Map([...winners, ...losers].map(p => [p.id, {
+            oldElo: 1000, newElo: winners.some(w => w.id === p.id) ? 1010 : 990,
+            delta: winners.some(w => w.id === p.id) ? 10 : -10, gamesPlayed: 1
+        }]));
+    };
+    game.statsService.updatePlayerStats = async (...args) => { statCalls.push(args); };
+    const giveUp = game.giveUp.bind(game);
+    game.giveUp = async id => { const result = await giveUp(id); statuses.push(result.status); return result; };
+    game.state.teams.team1.score = 1;
+    const ctx = id => ({ chat: { id: -1 }, from: { id, username: `p${id}` }, reply: (text, extra) => app.bot.telegram.sendMessage(-1, text, extra) });
+    await app.handlers.get('state')(ctx(1)); await tick();
+    if (end === 'giveup') await app.handlers.get(end)(ctx(1));
+    await app.handlers.get(end)(ctx(end === 'giveup' ? 3 : 1)); await tick();
+    assert.deepEqual(app.errors, []);
+    if (end === 'giveup') {
+        assert.deepEqual(statuses, ['voted', 'surrendered']);
+        assert.equal(game.state.isActive, false);
+        assert.equal(app.state.games.get(-1), game, 'surrender retains seats for rematch');
+        assert.deepEqual(ratingCalls, [[[2, 4], [1, 3]]]);
+        assert.equal(statCalls.length, 4);
+        assert.ok(calls.some(([method, payload]) => method === 'sendMessage' && payload.text.includes('ELO 1010 (+10)')));
+    } else {
+        assert.equal(app.state.games.has(-1), false, 'clear removes the game');
+        assert.deepEqual(ratingCalls, []); assert.deepEqual(statCalls, []);
+    }
+    const closed = calls.find(([method, payload]) => method === 'editMessageText' && payload.message_id === 1);
+    assert.ok(closed, 'ending/removing the game must close the visible old table');
+    assert.deepEqual(JSON.parse(JSON.stringify(closed[1].reply_markup)), { inline_keyboard: [] });
+    assert.doesNotMatch(closed[1].text, /Сейчас ход/); assert.deepEqual(app.errors, []);
+});
+
+test('rematch while old terminal edit is cooling down closes old ID, retains finals once, then replaces before cleanup', async () => {
+    const time = fakeClock(), calls = []; let limit = true;
+    const app = boot({ outgoingClock: time, api: (method, payload) => {
+        if (/^(send|edit|delete)/.test(method)) {
+            calls.push([method, payload]);
+            if (method === 'editMessageText' && limit) { limit = false; return Promise.reject(Object.assign(new Error('cooldown'), { response: { error_code: 429, parameters: { retry_after: 26 } } })); }
+            return Promise.resolve({ message_id: method === 'sendMessage' ? calls.length : payload.message_id });
+        }
+    } });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1); finalTrick(game);
+    let ratings = 0, stats = 0;
+    game.statsService.updateTeamRatings = async () => { ratings++; return new Map(); };
+    game.statsService.updatePlayerStats = async () => { stats++; };
+    const ctx = { chat: { id: -1 }, from: { id: 1 }, reply: (text, extra) => app.bot.telegram.sendMessage(-1, text, extra) };
+    await app.handlers.get('state')(ctx); await tick();
+    const finished = await app.web().play({ chatId: -1, game, locale: 'ru' }, 4, '♠Q'); await tick();
+    assert.equal(calls.filter(([method]) => method === 'editMessageText').length, 1, 'terminal edit has hit 429');
+    await app.handlers.get('rematch')(ctx); await tick();
+    assert.equal(game.state.isActive, true); assert.equal(calls.length, 2);
+    await time.advance(25999); assert.equal(calls.length, 2);
+    await time.advance(1); for (let i = 0; i < 10; i++) await time.advance(1000);
+    const closes = calls.filter(([method]) => method === 'editMessageText');
+    assert.equal(closes.length, 2); assert.ok(closes.every(([, payload]) => payload.message_id === 1));
+    const replacement = calls.findIndex(([method, payload]) => method === 'sendMessage' && payload.text.includes('Реванш'));
+    assert.ok(replacement > calls.findIndex(([method]) => method === 'editMessageText'));
+    const cleanup = calls.findIndex(([method]) => method === 'deleteMessage');
+    assert.ok(cleanup > replacement); assert.equal(calls[cleanup][1].message_id, 1);
+    for (const text of [finished.roundSummary, finished.roundResults]) assert.equal(calls.filter(([method, payload]) => method === 'sendMessage' && payload.text === text).length, 1);
+    assert.equal(ratings, 1); assert.equal(stats, 4); assert.equal(game.state.isActive, true);
+    assert.deepEqual(app.errors, []);
+});
+
+for (const end of ['giveup', 'clearbot', 'final-move']) test(`pending /state retry cannot reopen a table closed by ${end}`, async () => {
+    const time = fakeClock(), calls = []; let limited = false;
+    const app = boot({ outgoingClock: time, api: (method, payload) => {
+        if (/^(send|edit|delete)/.test(method)) {
+            calls.push([method, payload]);
+            if (method === 'editMessageText' && !limited) {
+                limited = true;
+                return Promise.reject(Object.assign(new Error('cooldown'), {
+                    response: { error_code: 429, parameters: { retry_after: 26 } }
+                }));
+            }
+            return Promise.resolve({ message_id: method === 'sendMessage' ? calls.length : payload.message_id });
+        }
+    } });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1);
+    if (end === 'final-move') finalTrick(game);
+    else game.state.teams.team1.score = 1;
+    let ratings = 0, stats = 0;
+    game.statsService.updateTeamRatings = async () => { ratings++; return new Map(); };
+    game.statsService.updatePlayerStats = async () => { stats++; };
+    const ctx = id => ({ chat: { id: -1 }, from: { id, username: `p${id}` },
+        reply: (text, extra) => app.bot.telegram.sendMessage(-1, text, extra) });
+    await app.handlers.get('state')(ctx(1)); await tick();
+    await app.handlers.get('state')(ctx(1)); await tick();
+    assert.equal(calls.length, 2);
+    assert.equal(limited, true, 'the active /state edit actually received 429');
+    assert.match(calls[1][1].text, /Первый ход/);
+    if (end === 'giveup') {
+        await app.handlers.get('giveup')(ctx(1));
+        assert.equal(game.state.isActive, true, 'first vote must not close the table');
+        await app.handlers.get('giveup')(ctx(3));
+    } else if (end === 'clearbot') await app.handlers.get('clearbot')(ctx(1));
+    else await app.web().play({ chatId: -1, game, locale: 'ru' }, 4, '♠Q');
+    await tick();
+    assert.equal(end === 'clearbot' ? app.state.games.has(-1) : game.state.isActive, false);
+    await time.advance(25999); assert.equal(calls.length, 2, 'respect shared cooldown');
+    await time.advance(1);
+    for (let i = 0; i < 10; i++) await time.advance(1000);
+    const edits = calls.filter(([method]) => method === 'editMessageText');
+    assert.equal(edits.length, 2, 'only failed active edit + terminal edit; no stale active retry after close');
+    assert.equal(edits[1][1].message_id, 1);
+    assert.doesNotMatch(edits[1][1].text, /Сейчас ход/);
+    assert.deepEqual(JSON.parse(JSON.stringify(edits[1][1].reply_markup)), { inline_keyboard: [] });
+    assert.equal(ratings, end === 'clearbot' ? 0 : 1);
+    assert.equal(stats, end === 'clearbot' ? 0 : 4);
+    assert.deepEqual(app.errors, []);
+});
+
+for (const firstSend of ['queued', 'in-flight']) test(`surrender with first table send ${firstSend} never recreates a closed active snapshot`, async () => {
+    const time = fakeClock(), calls = [], accepted = deferred();
+    const app = boot({ outgoingClock: time, api: (method, payload) => {
+        if (/^(send|edit|delete)/.test(method)) {
+            calls.push([method, payload]);
+            if (firstSend === 'in-flight' && method === 'sendMessage' && calls.length === 1) return accepted.promise;
+            return Promise.resolve({ message_id: method === 'sendMessage' ? calls.length : payload.message_id });
+        }
+    } });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = app.state.games.get(-1); game.state.teams.team1.score = 1;
+    game.statsService.updateTeamRatings = async () => new Map(); game.statsService.updatePlayerStats = async () => {};
+    const ctx = id => ({ chat: { id: -1 }, from: { id, username: `p${id}` },
+        reply: (text, extra) => app.bot.telegram.sendMessage(-1, text, extra) });
+    if (firstSend === 'queued') await app.bot.telegram.sendMessage(-1, 'warm');
+    await app.handlers.get('state')(ctx(1)); await tick();
+    await app.handlers.get('state')(ctx(1)); await tick();
+    await app.handlers.get('giveup')(ctx(1)); await app.handlers.get('giveup')(ctx(3)); await tick();
+    assert.equal(game.state.isActive, false);
+    assert.equal(calls.length, 1, 'state work finishes without awaiting first table delivery');
+    if (firstSend === 'in-flight') { accepted.resolve({ message_id: 91 }); await tick(); }
+    for (let i = 0; i < 10; i++) await time.advance(1000);
+    const edits = calls.filter(([method]) => method === 'editMessageText');
+    assert.equal(edits.length, firstSend === 'in-flight' ? 1 : 0, 'only close an accepted target, never create one');
+    if (edits.length) {
+        assert.equal(edits[0][1].message_id, 91);
+        assert.deepEqual(JSON.parse(JSON.stringify(edits[0][1].reply_markup)), { inline_keyboard: [] });
+    }
+    assert.equal(calls.filter(([method, payload]) => method === 'sendMessage' && payload.text.includes('Первый ход')).length,
+        firstSend === 'in-flight' ? 1 : 0, 'already-sent requests cannot be cancelled; pending active snapshots are discarded');
+    assert.deepEqual(app.errors, []);
+});
+
+for (const players of [1, 4]) test(`inactive ${players === 1 ? 'lobby' : 'prestart'} /state snapshots still send and edit`, async () => {
+    const calls = [], app = boot({ rows: [], outgoingClock: fakeClock(), api: (method, payload) => {
+        if (/^(send|edit|delete)/.test(method)) { calls.push([method, payload]); return Promise.resolve({ message_id: 91 }); }
+    } });
+    app.database.resolve(); app.restoration.resolve(); await tick();
+    const game = new BelkaGame(-1);
+    for (let id = 1; id <= players; id++) game.addPlayer({ id, username: `p${id}`, chatId: -1 });
+    app.state.games.set(-1, game);
+    const ctx = { chat: { id: -1 }, from: { id: 1 }, reply: (text, extra) => app.bot.telegram.sendMessage(-1, text, extra) };
+    await app.handlers.get('state')(ctx); await tick();
+    await app.handlers.get('state')(ctx); await tick();
+    assert.equal(game.state.isActive, false);
+    assert.deepEqual(calls.map(([method]) => method), ['sendMessage', 'editMessageText']);
+    assert.equal(calls[1][1].message_id, 91); assert.match(calls[1][1].text, /p1/);
+    assert.deepEqual(app.errors, []);
+});
+
 test('real swap seat changes are serialized with a queued start and cannot edit the started match', async () => {
     const app = boot({ outgoingClock: instantClock() });
     app.database.resolve(); app.restoration.resolve(); await tick();

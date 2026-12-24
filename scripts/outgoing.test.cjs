@@ -117,11 +117,11 @@ test('real Telegraf per-update ctx.reply, bot sends and stickers share one queue
     await tick();
     assert.deepEqual(calls.map(c => c[0]), ['sendMessage', 'getMe']);
     assert.equal(calls[0][1].message_thread_id, 7);
-    await time.advance(3100);
+    await time.advance(100);
     await mini;
-    await time.advance(3100);
+    await time.advance(100);
     await Promise.all([reply, sticker]);
-    assert.deepEqual(calls.map(c => [c[0], c[2]]), [['sendMessage', 0], ['getMe', 0], ['sendMessage', 3100], ['sendSticker', 6200]]);
+    assert.deepEqual(calls.map(c => [c[0], c[2]]), [['sendMessage', 0], ['getMe', 0], ['sendMessage', 100], ['sendSticker', 200]]);
 });
 
 test('obsolete queued snapshots and 429 retries are skipped without consuming another attempt slot', async () => {
@@ -180,25 +180,25 @@ test('zero retry_after cannot create a busy loop or bypass group pacing', async 
         return 'ok';
     });
     await tick();
-    await time.advance(3099);
+    await time.advance(99);
     assert.deepEqual(calls, [0]);
     await time.advance(1);
     assert.equal(await job, 'ok');
-    assert.deepEqual(calls, [0, 3100]);
+    assert.deepEqual(calls, [0, 100]);
 });
 
-test('serializes a group burst, pacing attempts 3100ms apart; other chats are independent', async () => {
+test('serializes a short group burst, pacing attempts 100ms apart; other chats are independent', async () => {
     const { q, time } = queue();
     const calls = [];
     const send = label => () => { calls.push([label, time.now()]); return Promise.resolve(label); };
     const jobs = [q.send(-1, send('a')), q.send('-1', send('b')), q.send(-1, send('c')), q.send(-2, send('other'))];
     await tick();
     assert.deepEqual(calls, [['a', 0], ['other', 0]]);
-    await time.advance(3099);
+    await time.advance(99);
     assert.equal(calls.length, 2);
     await time.advance(1);
-    assert.deepEqual(calls[2], ['b', 3100]);
-    await time.advance(3100);
-    assert.deepEqual(calls[3], ['c', 6200]);
+    assert.deepEqual(calls[2], ['b', 100]);
+    await time.advance(100);
+    assert.deepEqual(calls[3], ['c', 200]);
     assert.deepEqual(await Promise.all(jobs), ['a', 'b', 'c', 'other']);
 });
