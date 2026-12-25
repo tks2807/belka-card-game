@@ -6,8 +6,6 @@ import { Player, CardSuit, Card, TableCard, GameState, CardRank, MoveResult } fr
 import { StatsService } from './services/StatsService';
 import { chatManager } from './services/ChatManager';
 import { LocaleService } from './services/LocaleService';
-import { OutgoingQueue, installOutgoingQueue } from './services/OutgoingQueue';
-import { GameCoordinator, OrderedPersistence } from './services/GameCoordinator';
 import { Locale, t, translate, localize, withLocale, currentLocale, metadataText, seasonName } from './i18n';
 import { titleName, normalizeTitle } from './i18n/titles';
 import { createWebApp } from './webapp';
@@ -75,6 +73,10 @@ const httpOptions = {
 const databaseReady = setupDatabase()
   .then(() => {
     console.log('Database initialized successfully');
+  })
+  .catch((err) => {
+    console.error('Error initializing database:', err);
+    process.exit(1);
   });
 
 // Инициализируем бота с дополнительными настройками
@@ -93,58 +95,12 @@ const bot = new Telegraf(process.env['BOT_TOKEN'] || '', {
   handleSupergroups: true
 });
 
-const coordinator = new GameCoordinator(id => chatManager.getActualChatId(id),
-    error => console.error('[NOTIFY] Deferred delivery failed:', error));
-const persistence = new OrderedPersistence(error => console.error('[PERSIST] Ordered write failed:', error));
-
-const acknowledgedCallbacks = new WeakSet<object>();
-function acknowledgeCallback(ctx: any, force = false): void {
-    if ((!ctx.callbackQuery && !force) || typeof ctx.answerCbQuery !== 'function' || acknowledgedCallbacks.has(ctx)) return;
-    acknowledgedCallbacks.add(ctx);
-    try { void Promise.resolve(ctx.answerCbQuery()).catch(() => console.error('[OUTBOX] Callback acknowledgement failed')); }
-    catch { console.error('[OUTBOX] Callback acknowledgement failed'); }
-}
-
-// Read-only/statistics handlers await their reads, never queued delivery. No game lock.
-// Keep real delivery promises inside the operation (no synthetic message IDs).
-function deliverReadonly(operation: () => unknown): void {
-    try { void Promise.resolve(operation()).catch(error => console.error('[NOTIFY] Read-only delivery failed:', error)); }
-    catch (error) { console.error('[NOTIFY] Read-only delivery failed:', error); }
-}
-
-// Stage immutable transport arguments, never delivery promises, during state work.
-function stagedContext(ctx: any): any {
-    return new Proxy(ctx, { get(target, property) {
-        const value = Reflect.get(target, property, target);
-        if (property === 'answerCbQuery' && acknowledgedCallbacks.has(target)) return () => Promise.resolve();
-        if (typeof value !== 'function') return value;
-        if (typeof property === 'string' && /^(reply|editMessage|answerCbQuery)/.test(property)) {
-            return (...args: any[]) => {
-                const snapshot = JSON.parse(JSON.stringify(args));
-                if (coordinator.effect(() => value.apply(target, snapshot))) return Promise.resolve({ message_id: 0 });
-                return value.apply(target, args);
-            };
-        }
-        return value.bind(target);
-    } });
-}
-function gameHandler(handler: (ctx: any) => unknown, callback = false) {
-    return async (ctx: any) => {
-        acknowledgeCallback(ctx, callback);
-        return ctx.chat?.id === undefined ? handler(ctx) : coordinator.run(ctx.chat.id, () => handler(stagedContext(ctx)));
-    };
-}
-
-const outgoingQueue = new OutgoingQueue(undefined, event => console.log('[OUTBOX]', JSON.stringify(event)));
-installOutgoingQueue(bot, outgoingQueue);
-// Acknowledge before locale middleware can wait for game ownership. No game reads.
-bot.use((ctx, next) => { acknowledgeCallback(ctx); return next(); });
 // All handlers and helpers inherit the locale of the source chat, not the user.
 bot.use(async (ctx, next) => {
     const sourceChatId = ctx.chat?.id ?? playerCardsInPrivateChat.get(ctx.from?.id ?? 0)?.gameId;
     const chatId = sourceChatId === undefined ? undefined : chatManager.getActualChatId(sourceChatId);
     const locale = chatId === undefined ? 'ru' : await localeService.get(chatId);
-    if (chatId !== undefined && !ctx.inlineQuery) await coordinator.run(chatId, () => { games.get(chatId)?.setLocale(locale); });
+    if (chatId !== undefined) games.get(chatId)?.setLocale(locale);
     return withLocale(locale, () => next());
 });
 
@@ -180,7 +136,8 @@ bot.telegram.sendMessage = async (chatId: number | string, text: string, extra?:
       
       // Сохраняем новое сопоставление
       if (typeof oldChatId === 'number') {
-        await migrateGame(oldChatId, newChatId);
+        chatManager.addMapping(oldChatId, newChatId);
+        await localeService.migrate(oldChatId, newChatId);
       }
       
       // Пробуем отправить сообщение в новый чат
@@ -224,7 +181,8 @@ bot.telegram.sendSticker = async (chatId: number | string, sticker: string, extr
       
       // Сохраняем новое сопоставление
       if (typeof oldChatId === 'number') {
-        await migrateGame(oldChatId, newChatId);
+        chatManager.addMapping(oldChatId, newChatId);
+        await localeService.migrate(oldChatId, newChatId);
       }
       
       // Пробуем отправить стикер в новый чат
@@ -268,7 +226,49 @@ bot.catch(async (err, ctx) => {
       
       if (oldChatId) {
         // Сохраняем сопоставление в ChatManager
-        await migrateGame(oldChatId, newChatId);
+        chatManager.addMapping(oldChatId, newChatId);
+        await localeService.migrate(oldChatId, newChatId);
+        
+        // Получаем игру из старого чата
+        const game = games.get(oldChatId);
+        
+        if (game) {
+          // Переносим игру в новый чат
+          games.set(newChatId, game);
+          games.delete(oldChatId);
+          
+          // Обновляем ID чата для всех игроков
+          const gameState = game.getGameState();
+          
+          gameState.players.forEach(player => {
+            if (player.chatId === oldChatId) {
+              player.chatId = newChatId;
+            }
+            
+            // Обновляем карты в хранилище
+            const playerInfo = playerCardsInPrivateChat.get(player.id);
+            if (playerInfo && playerInfo.gameId === oldChatId) {
+              playerCardsInPrivateChat.set(player.id, {
+                ...playerInfo,
+                gameId: newChatId
+              });
+            }
+          });
+          
+          // Сообщаем об успешной миграции
+          try {
+            bot.telegram.sendMessage(
+              newChatId, 
+              localize('chat.migrated')
+            );
+            console.log('[MIGRATION] Игра успешно перенесена в новый чат');
+          } catch (sendError) {
+            console.error('[MIGRATION] Ошибка при отправке сообщения в новый чат:', sendError);
+          }
+        } else {
+          // Если игры нет, просто сохраняем сопоставление
+          console.log(`[MIGRATION] Игра не найдена для чата ${oldChatId}, сохраняем только сопоставление`);
+        }
         
         // Пробуем отправить сообщение в новый чат
         try {
@@ -288,79 +288,27 @@ bot.catch(async (err, ctx) => {
 
 // Хранилище игр
 const games = new Map<number, BelkaGame>();
-const latestAnnouncement = new WeakMap<BelkaGame, object>();
-const tableGenerations = new WeakMap<BelkaGame, object>();
-function tableGeneration(game: BelkaGame): object {
-    let generation = tableGenerations.get(game);
-    if (!generation) { generation = {}; tableGenerations.set(game, generation); }
-    return generation;
-}
-// Called under ownership: capture text, markup and generation now, deliver after release.
-function publishTable(ctx: any, chatId: number, game: BelkaGame, text: string, extra?: any): void {
-    const generation = tableGeneration(game), version = {};
-    latestAnnouncement.set(game, version);
-    const frozen = extra === undefined ? undefined : JSON.parse(JSON.stringify(extra));
-    const deliver = () => outgoingQueue.withTable(generation,
-        () => games.get(chatId) === game && tableGenerations.get(game) === generation && latestAnnouncement.get(game) === version,
-        () => safeSendMessage(ctx, text, frozen));
-    if (!coordinator.effect(deliver)) void deliver();
-}
-
-// Captured generation survives rematch; the outbox closes only that generation's accepted ID.
-function closeCurrentTable(chatId: number, game: BelkaGame, text = localize('error.noActiveGame')): void {
-    latestAnnouncement.delete(game); // Invalidate queued active snapshots, not the captured terminal generation.
-    const generation = tableGeneration(game);
-    const deliver = () => outgoingQueue.withClosedTable(generation, () => bot.telegram.sendMessage(chatId, text, {
-        reply_markup: { inline_keyboard: [] }
-    }));
-    if (!coordinator.effect(deliver)) deliverReadonly(deliver);
-}
-
-// Acquire both identities before publishing a migration, so old/new updates share state.
-async function migrateGame(oldChatId: number, newChatId: number): Promise<void> {
-    const ids = [...new Set([chatManager.getActualChatId(oldChatId), chatManager.getActualChatId(newChatId)])].sort((a, b) => a - b);
-    const transfer = async () => {
-        const source = chatManager.getActualChatId(oldChatId);
-        const game = games.get(source) ?? games.get(oldChatId);
-        if (game && games.has(newChatId) && games.get(newChatId) !== game) throw new Error('Migration target already has a game');
-        await localeService.migrate(oldChatId, newChatId);
-        chatManager.addMapping(oldChatId, newChatId);
-        if (!game || source === newChatId) return;
-        game.migrateChatId(newChatId);
-        games.set(newChatId, game);
-        if (source !== newChatId) games.delete(source);
-        if (oldChatId !== newChatId) games.delete(oldChatId);
-        for (const player of game.getGameState().players) {
-            const info = playerCardsInPrivateChat.get(player.id);
-            if (info && (info.gameId === oldChatId || info.gameId === source)) info.gameId = newChatId;
-        }
-        const tokens = emojiStores.get(source);
-        if (tokens) { emojiStores.set(newChatId, tokens); emojiStores.delete(source); }
-        const swap = pendingSwap.get(source);
-        if (swap) { pendingSwap.set(newChatId, swap); pendingSwap.delete(source); }
-        clearMoveTimer(source);
-        void deleteGameState(source);
-        if (game.getGameState().isActive) void saveGameState(newChatId, game);
-    };
-    await coordinator.run(ids[0], () => ids.length === 1 ? transfer() : coordinator.run(ids[1], transfer));
-    if (games.has(newChatId)) void bot.telegram.sendMessage(newChatId, localize('chat.migrated')).catch(error => console.error('[MIGRATION] Notification failed:', error));
-}
 
 // === State persistence helpers (#6) ===
-function saveGameState(chatId: number, game: BelkaGame): Promise<void> {
-    // Serialize NOW: getSerializableState contains references to mutable engine data.
-    let snapshot: string;
-    try { snapshot = JSON.stringify(game.getSerializableState()); }
-    catch (error) { console.error('[PERSIST] Snapshot failed:', error); return Promise.resolve(); }
-    return persistence.schedule(chatId, () => pool.query(`
-        INSERT INTO active_games (chat_id, game_state, updated_at)
-        VALUES ($1, $2, NOW())
-        ON CONFLICT (chat_id) DO UPDATE SET game_state = $2, updated_at = NOW()
-    `, [chatId, snapshot]));
+async function saveGameState(chatId: number, game: BelkaGame): Promise<void> {
+    try {
+        const state = game.getSerializableState();
+        await pool.query(`
+            INSERT INTO active_games (chat_id, game_state, updated_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (chat_id) DO UPDATE SET game_state = $2, updated_at = NOW()
+        `, [chatId, JSON.stringify(state)]);
+    } catch (err) {
+        console.error('[PERSIST] Error saving game state:', err);
+    }
 }
 
-function deleteGameState(chatId: number): Promise<void> {
-    return persistence.schedule(chatId, () => pool.query('DELETE FROM active_games WHERE chat_id = $1', [chatId]));
+async function deleteGameState(chatId: number): Promise<void> {
+    try {
+        await pool.query('DELETE FROM active_games WHERE chat_id = $1', [chatId]);
+    } catch (err) {
+        console.error('[PERSIST] Error deleting game state:', err);
+    }
 }
 
 async function loadSavedGames(): Promise<void> {
@@ -369,25 +317,18 @@ async function loadSavedGames(): Promise<void> {
         for (const row of result.rows) {
             const chatId = Number(row.chat_id);
             const data = row.game_state;
-            if (!data || typeof data.isActive !== 'boolean') {
-                throw new Error(`[PERSIST] Invalid saved game for chat ${chatId}`);
-            }
-            if (!data.isActive) {
+            if (!data || !data.isActive) {
+                await deleteGameState(chatId);
                 continue;
             }
             const game = new BelkaGame(chatId, await localeService.get(chatId));
             game.restoreFromSerializedState(data);
             games.set(chatId, game);
-            initEmojiMapForDeal(chatId);
-            game.getGameState().players.forEach(player => {
-                playerCardsInPrivateChat.set(player.id, { cards: [...player.cards], gameId: chatId });
-            });
             console.log(`[PERSIST] Restored game for chat ${chatId}`);
         }
         console.log(`[PERSIST] Loaded ${result.rows.length} saved game(s)`);
     } catch (err) {
         console.error('[PERSIST] Error loading saved games:', err);
-        throw err;
     }
 }
 
@@ -441,8 +382,6 @@ function clearEmojiStore(chatId: number) {
 }
 
 function initEmojiMapForDeal(chatId: number) {
-  const game = games.get(chatId);
-  if (game) latestAnnouncement.delete(game);
   const shuffled = shuffleArray(EMOJI_TOKENS);
   const store: EmojiStore = { e2c: new Map(), c2e: new Map() };
 
@@ -536,7 +475,34 @@ const stickerToCard: Map<string, { suit: CardSuit, rank: CardRank }> = new Map()
 // Дополнительная Map для поиска по file_unique_id (будет заполнена при логировании стикеров)
 const uniqueIdToCard: Map<string, { suit: CardSuit, rank: CardRank }> = new Map();
 
+// === Move message tracking (per chat) ===
+const moveMessageIds = new Map<number, number[]>(); // chatId -> list of message_ids
 
+function trackMoveMessage(chatId: number, messageId: number) {
+  if (!moveMessageIds.has(chatId)) moveMessageIds.set(chatId, []);
+  moveMessageIds.get(chatId)!.push(messageId);
+}
+
+// Удаление только snapshot id сообщений о ходе после задержки (чтобы не удалить новые)
+function scheduleClearTrackedMoveMessages(chatId: number, delayMs = 1500) {
+  const idsSnapshot = moveMessageIds.get(chatId) ? [...moveMessageIds.get(chatId)!] : [];
+  if (idsSnapshot.length === 0) return;
+  setTimeout(async () => {
+    for (const id of idsSnapshot) {
+      try {
+        await bot.telegram.deleteMessage(chatId, id);
+      } catch (e) {
+        console.log(`[LOG] Не удалось удалить сообщение ${id} в чате ${chatId}:`, (e as any)?.message || e);
+      }
+    }
+    // Удаляем только те id, которые были в снимке
+    const current = moveMessageIds.get(chatId);
+    if (current) {
+      const remaining = current.filter(mid => !idsSnapshot.includes(mid));
+      if (remaining.length > 0) moveMessageIds.set(chatId, remaining); else moveMessageIds.delete(chatId);
+    }
+  }, delayMs);
+}
 
 function scheduleDeleteMessage(chatId: number, messageId: number, delayMs = 3000) {
   setTimeout(async () => {
@@ -710,8 +676,6 @@ function gameKeyboard(chatId: number, withTable = false) {
 
 // Безопасная отправка сообщений
 async function safeSendMessage(ctx: any, text: string, extra?: any) {
-  const snapshot = extra === undefined ? undefined : JSON.parse(JSON.stringify(extra));
-  if (coordinator.effect(() => safeSendMessage(ctx, text, snapshot))) return { message_id: 0 };
   try {
     return await ctx.reply(text, extra);
   } catch (error: any) {
@@ -747,7 +711,8 @@ async function safeSendMessage(ctx: any, text: string, extra?: any) {
       
       // Сохраняем новое сопоставление
       if (oldChatId && typeof oldChatId === 'number') {
-        await migrateGame(oldChatId, newChatId);
+        chatManager.addMapping(oldChatId, newChatId);
+        await localeService.migrate(oldChatId, newChatId);
         
         // Пробуем отправить сообщение в новый чат
         try {
@@ -775,7 +740,7 @@ bot.start(async (ctx) => {
         const actualChatId = chatManager.getActualChatId(chatId);
 
         const locale = await localeService.get(actualChatId);
-        deliverReadonly(() => safeSendMessage(ctx, t(locale, 'start')));
+        await safeSendMessage(ctx, t(locale, 'start'));
     } catch (error) {
         console.error('Ошибка в команде /start:', error);
     }
@@ -786,14 +751,14 @@ bot.command('language', async (ctx) => {
     if (!chatId) return;
     const actualChatId = chatManager.getActualChatId(chatId);
     const locale = await localeService.get(actualChatId);
-    deliverReadonly(() => ctx.reply(t(locale, 'languagePrompt'), {
+    await ctx.reply(t(locale, 'languagePrompt'), {
         reply_markup: {
             inline_keyboard: [[
                 { text: t(locale, 'languageRussian'), callback_data: 'language:ru' },
                 { text: t(locale, 'languageKazakh'), callback_data: 'language:kk' }
             ]]
         }
-    }));
+    });
 });
 
 // Обработчик команды /help
@@ -806,14 +771,14 @@ bot.help(async (ctx) => {
         const actualChatId = chatManager.getActualChatId(chatId);
 
         const helpText = t(await localeService.get(actualChatId), 'help');
-        deliverReadonly(() => safeSendMessage(ctx, helpText));
+        await safeSendMessage(ctx, helpText);
     } catch (error) {
         console.error('Ошибка в команде /help:', error);
     }
 });
 
 // Обработчик команды /join
-bot.command('join', gameHandler(async (ctx) => {
+bot.command('join', async (ctx) => {
     try {
         const chatId = ctx.chat?.id;
         if (!chatId) return;
@@ -907,22 +872,22 @@ bot.command('join', gameHandler(async (ctx) => {
         console.error('Ошибка в команде /join:', error);
         // Не выбрасываем ошибку дальше, чтобы не останавливать бота
     }
-}));
+});
 
 // Обработка команды /warmuty - для благодарностей участникам проекта
 bot.command('warmuty', async (ctx) => {
   try {
       const thanksMessage = localize('credits.thanks');
       
-      deliverReadonly(() => safeSendMessage(ctx, thanksMessage));
+      await safeSendMessage(ctx, thanksMessage);
   } catch (error) {
       console.error('Ошибка при выполнении команды warmuty: ', error);
-      deliverReadonly(() => safeSendMessage(ctx, localize('credits.error')));
+      await safeSendMessage(ctx, localize('credits.error'));
   }
 });
 
 // Обработчик команды /startbelka
-bot.command('startbelka', gameHandler(async (ctx) => {
+bot.command('startbelka', async (ctx) => {
     try {
         const chatId = ctx.chat?.id;
         if (!chatId) return;
@@ -963,8 +928,6 @@ bot.command('startbelka', gameHandler(async (ctx) => {
         
         // Запускаем игру в режиме "белка" (до 12 глаз)
         const gameSummary = game.startGame('belka');
-        tableGenerations.set(game, {});
-        void saveGameState(actualChatId, game);
         
         // Получаем обновленное состояние игры
         const updatedState = game.getGameState();
@@ -982,7 +945,7 @@ bot.command('startbelka', gameHandler(async (ctx) => {
         });
         
         // Отправляем информацию о начальном состоянии игры в чат
-        publishTable(ctx, actualChatId, game, gameSummary, {
+        await safeSendMessage(ctx, gameSummary, {
           reply_markup: gameKeyboard(actualChatId, true)
       });
 
@@ -995,10 +958,10 @@ bot.command('startbelka', gameHandler(async (ctx) => {
         console.error('Ошибка в команде /startbelka:', error);
         // Не выбрасываем ошибку дальше, чтобы не останавливать бота
     }
-}));
+});
 
 // Обработчик команды /startwalka
-bot.command('startwalka', gameHandler(async (ctx) => {
+bot.command('startwalka', async (ctx) => {
     try {
         const chatId = ctx.chat?.id;
         if (!chatId) return;
@@ -1039,8 +1002,6 @@ bot.command('startwalka', gameHandler(async (ctx) => {
         
         // Запускаем игру в режиме "Шалқа" (до 6 глаз)
         const gameSummary = game.startGame('walka');
-        tableGenerations.set(game, {});
-        void saveGameState(actualChatId, game);
         
         // Получаем обновленное состояние игры
         const updatedState = game.getGameState();
@@ -1058,7 +1019,7 @@ bot.command('startwalka', gameHandler(async (ctx) => {
         });
         
         // Отправляем информацию о начальном состоянии игры в чат
-        publishTable(ctx, actualChatId, game, gameSummary, {
+        await safeSendMessage(ctx, gameSummary, {
           reply_markup: gameKeyboard(actualChatId, true)
       });
 
@@ -1071,10 +1032,10 @@ bot.command('startwalka', gameHandler(async (ctx) => {
         console.error('Ошибка в команде /startwalka:', error);
         // Не выбрасываем ошибку дальше, чтобы не останавливать бота
     }
-}));
+});
 
 // Быстрый реванш теми же четырьмя игроками и в том же режиме.
-bot.command('rematch', gameHandler(async (ctx) => {
+bot.command('rematch', async (ctx) => {
     const chatId = ctx.chat?.id;
     if (!chatId) return;
     const actualChatId = chatManager.getActualChatId(chatId);
@@ -1083,18 +1044,16 @@ bot.command('rematch', gameHandler(async (ctx) => {
     const state = game.getGameState();
     if (state.isActive || state.players.length !== 4) return await safeSendMessage(ctx, localize('rematch.unavailable'));
     const summary = game.startGame(state.gameMode);
-    tableGenerations.set(game, {});
-    void saveGameState(actualChatId, game);
     const next = game.getGameState();
     initEmojiMapForDeal(actualChatId);
     next.players.forEach(player => playerCardsInPrivateChat.set(player.id, { cards: [...player.cards], gameId: actualChatId }));
-    publishTable(ctx, actualChatId, game, localize('rematch.started', { 0: summary }), { reply_markup: gameKeyboard(actualChatId, true) });
+    await safeSendMessage(ctx, localize('rematch.started', { 0: summary }), { reply_markup: gameKeyboard(actualChatId, true) });
     const first = next.players[next.currentPlayerIndex];
     if (first) setMoveTimer(actualChatId, first.id);
-}));
+});
 
 // Обработчик команды /state
-bot.command('state', gameHandler(async (ctx) => {
+bot.command('state', async (ctx) => {
     try {
         const chatId = ctx.chat?.id;
         if (!chatId) return;
@@ -1123,17 +1082,17 @@ bot.command('state', gameHandler(async (ctx) => {
 
         // Получаем и отправляем информацию о текущем состоянии игры
         const gameSummary = game.getGameSummary();
-        publishTable(ctx, actualChatId, game, gameSummary, {
+        await safeSendMessage(ctx, gameSummary, {
             reply_markup: gameKeyboard(actualChatId, true)
         });
     } catch (error) {
         console.error('Ошибка в команде /state:', error);
         // Не выбрасываем ошибку дальше, чтобы не останавливать бота
     }
-}));
+});
 
 // Обработчик команды /lasttrick
-bot.command('lasttrick', gameHandler(async (ctx) => {
+bot.command('lasttrick', async (ctx) => {
     try {
         const chatId = ctx.chat?.id;
         if (!chatId) return;
@@ -1160,16 +1119,15 @@ bot.command('lasttrick', gameHandler(async (ctx) => {
             return;
         }
 
-        const summary = game.getLastTrickSummary();
-        coordinator.effect(async () => {
-            const sent = await safeSendMessage(ctx, summary);
-            if (sent?.message_id) scheduleDeleteMessage(actualChatId, sent.message_id, 3000);
-        });
+        const sent = await safeSendMessage(ctx, game.getLastTrickSummary());
+        if (sent?.message_id) {
+            scheduleDeleteMessage(actualChatId, sent.message_id, 3000);
+        }
     } catch (error) {
         console.error('Ошибка в команде /lasttrick:', error);
         await safeSendMessage(ctx, localize('lastTrick.error'));
     }
-}));
+});
 
 const statsService = new StatsService();
 
@@ -1187,7 +1145,7 @@ async function sendLeaderboardAllImproved(ctx: any, offset = 0, isEdit = false) 
   const leaderboardEntries = await statsService.getLeaderboardAllImproved(offset, limit);
   console.log('Fetched improved leaderboardEntries.length:', leaderboardEntries.length);
   if (leaderboardEntries.length === 0 && offset === 0) {
-      deliverReadonly(() => ctx.reply(localize('rating.emptyGlobal')));
+      await ctx.reply(localize('rating.emptyGlobal'));
       return;
     }
     let message = localize('rating.globalHeader');
@@ -1221,10 +1179,10 @@ async function sendLeaderboardAllImproved(ctx: any, offset = 0, isEdit = false) 
   const replyMarkup = { inline_keyboard: [keyboard] };
   if (isEdit) {
     console.log('Editing improved leaderboard message...');
-    deliverReadonly(() => ctx.editMessageText(message, { reply_markup: replyMarkup, parse_mode: 'Markdown' }));
+    await ctx.editMessageText(message, { reply_markup: replyMarkup, parse_mode: 'Markdown' });
   } else {
     console.log('Sending new improved leaderboard message...');
-    deliverReadonly(() => ctx.reply(message, { reply_markup: replyMarkup, parse_mode: 'Markdown' }));
+    await ctx.reply(message, { reply_markup: replyMarkup, parse_mode: 'Markdown' });
   }
 }
 
@@ -1237,7 +1195,7 @@ async function sendLeaderboardChatImproved(ctx: any, chatId: number, offset = 0,
   const leaderboardEntries = await statsService.getLeaderboardChatImproved(chatId, offset, limit);
   console.log('Fetched improved chat leaderboardEntries.length:', leaderboardEntries.length);
   if (leaderboardEntries.length === 0 && offset === 0) {
-    deliverReadonly(() => safeSendMessage(ctx, localize('rating.emptyChat')));
+    await safeSendMessage(ctx, localize('rating.emptyChat'));
     return;
   }
   let message = localize('rating.chatHeader');
@@ -1273,10 +1231,10 @@ async function sendLeaderboardChatImproved(ctx: any, chatId: number, offset = 0,
   const replyMarkup = { inline_keyboard: [keyboard] };
   if (isEdit) {
     console.log('Editing improved chat leaderboard message...');
-    deliverReadonly(() => ctx.editMessageText(message, { reply_markup: replyMarkup, parse_mode: 'Markdown' }));
+    await ctx.editMessageText(message, { reply_markup: replyMarkup, parse_mode: 'Markdown' });
   } else {
     console.log('Sending new improved chat leaderboard message...');
-    deliverReadonly(() => safeSendMessage(ctx, message, { reply_markup: replyMarkup, parse_mode: 'Markdown' }));
+    await safeSendMessage(ctx, message, { reply_markup: replyMarkup, parse_mode: 'Markdown' });
   }
 }
 
@@ -1314,7 +1272,7 @@ bot.action(/leaderboardchatimproved:(\d+)/, async (ctx) => {
   await sendLeaderboardChatImproved(ctx, actualChatId, Math.max(0, offset), true);
 });
 
-bot.action(/^language:(ru|kk)$/, gameHandler(async (ctx) => {
+bot.action(/^language:(ru|kk)$/, async (ctx) => {
   const chatId = ctx.chat?.id;
   if (!chatId) return;
   const locale = ctx.match[1] as Locale;
@@ -1322,9 +1280,8 @@ bot.action(/^language:(ru|kk)$/, gameHandler(async (ctx) => {
     games.get(chatManager.getActualChatId(chatId))?.setLocale(locale);
   await ctx.answerCbQuery();
   await ctx.editMessageText(t(locale, 'languageChanged'));
-  const actualChatId = chatManager.getActualChatId(chatId);
-  coordinator.effect(() => updateChatMenu(actualChatId, locale));
-}, true));
+  await updateChatMenu(chatManager.getActualChatId(chatId), locale).catch(error => console.error('Cannot update chat command menu:', error));
+});
 
 // --- Auto-move system ---
 
@@ -1350,12 +1307,10 @@ function clearMoveTimer(_chatId: number) {
 // Функция для автоматического хода
 async function makeAutoMove(chatId: number, playerId: number) {
   const locale = await localeService.get(chatManager.getActualChatId(chatId));
-  await coordinator.run(chatId, () => { games.get(chatManager.getActualChatId(chatId))?.setLocale(locale); });
+  games.get(chatId)?.setLocale(locale);
   return withLocale(locale, () => makeAutoMoveLocalized(chatId, playerId));
 }
-async function makeAutoMoveLocalized(chatId: number, playerId: number): Promise<void> {
-  if (!coordinator.owns(chatId)) return coordinator.run(chatId, () => makeAutoMoveLocalized(chatId, playerId));
-  chatId = chatManager.getActualChatId(chatId);
+async function makeAutoMoveLocalized(chatId: number, playerId: number) {
   try {
     const game = games.get(chatId);
     if (!game) {
@@ -1386,7 +1341,7 @@ async function makeAutoMoveLocalized(chatId: number, playerId: number): Promise<
     console.log(`[TIMER] Автоматический ход игрока ${currentPlayer.username}: ${selectedCard.suit}${selectedCard.rank}`);
     
     // Делаем ход
-    const result = await applyMove(chatId, game, playerId, cardIndex);
+    const result = await game.makeMove(playerId, cardIndex);
     
     // Очищаем старый таймер (он уже сработал, но нужно убрать из map)
     activeTimers.delete(chatId);
@@ -1394,9 +1349,27 @@ async function makeAutoMoveLocalized(chatId: number, playerId: number): Promise<
     if (result.success) {
       // Отправляем уведомление об автоматическом ходе
       const autoMessage = localize('timer.autoMove', { 0: currentPlayer.username, 1: selectedCard.suit, 2: selectedCard.rank });
-      coordinator.effect(() => bot.telegram.sendMessage(chatId, autoMessage));
-      announceMove(chatId, game, result, (text, extra) => bot.telegram.sendMessage(chatId, text, extra))
-        .catch(error => console.error('[NOTIFY] Auto-move announcement failed:', error));
+      await bot.telegram.sendMessage(chatId, autoMessage);
+      
+      // Обрабатываем результат как обычно
+      if (result.isRoundComplete && result.roundSummary) {
+        // Чуть подождём и удалим предыдущие сообщения о ходе
+        scheduleClearTrackedMoveMessages(chatId, 1500);
+        const sent = await bot.telegram.sendMessage(chatId, result.roundSummary, {
+          parse_mode: 'HTML',
+          reply_markup: gameKeyboard(chatId)
+        });
+        // Тречим сводку раунда, если это ещё не финальные результаты всего раунда
+        if (!result.isGameRoundComplete) {
+          trackMoveMessage(chatId, sent.message_id);
+        }
+        if (result.isGameRoundComplete && result.roundResults) {
+          await bot.telegram.sendMessage(chatId, result.roundResults, {
+            parse_mode: 'HTML',
+            reply_markup: gameKeyboard(chatId, true)
+          });
+        }
+      }
       
       // Устанавливаем таймер для следующего игрока (если игра ещё активна)
       const updatedStateAfterAuto = game.getGameState();
@@ -1581,7 +1554,7 @@ function findOptimalCardForAutoMove(player: Player, gameState: GameState): numbe
 // });
 
 // Сдача засчитывается только при подтверждении обоих игроков одной команды.
-bot.command('giveup', gameHandler(async (ctx) => {
+bot.command('giveup', async (ctx) => {
     try {
         const chatId = ctx.chat?.id;
         const userId = ctx.from?.id;
@@ -1618,7 +1591,6 @@ bot.command('giveup', gameHandler(async (ctx) => {
                 await safeSendMessage(ctx, localize('giveup.vote', { 0: username, 1: result.surrenderingTeam }));
                 break;
             case 'surrendered': {
-                closeCurrentTable(actualChatId, game);
                 clearMoveTimer(actualChatId);
                 deleteGameState(actualChatId).catch(console.error);
                 const winner = result.surrenderingTeam === 1 ? 2 : 1;
@@ -1630,10 +1602,10 @@ bot.command('giveup', gameHandler(async (ctx) => {
         console.error('Ошибка в команде /giveup:', error);
         await safeSendMessage(ctx, localize('giveup.error'));
     }
-}));
+});
 
 // Обработчик команды /clearbot
-bot.command('clearbot', gameHandler(async (ctx) => {
+bot.command('clearbot', async (ctx) => {
     try {
         const chatId = ctx.chat?.id;
         if (!chatId) return;
@@ -1658,7 +1630,6 @@ bot.command('clearbot', gameHandler(async (ctx) => {
         }
         
         if (gameExists && gameToClean) {
-            closeCurrentTable(actualChatId, gameToClean);
             const gameState = gameToClean.getGameState();
             // Очищаем карты всех игроков из хранилища
             gameState.players.forEach(player => {
@@ -1688,7 +1659,7 @@ bot.command('clearbot', gameHandler(async (ctx) => {
         console.error('Ошибка в команде /clearbot:', error);
         await ctx.reply(localize('clearbot.error'));
     }
-}));
+});
 
 // Команда для отображения системы рангов
 bot.command('ranks', async (ctx) => {
@@ -1706,7 +1677,7 @@ bot.command('ranks', async (ctx) => {
     
     message += t(locale, 'rankTip');
     
-    deliverReadonly(() => ctx.reply(message, { parse_mode: 'Markdown' }));
+    await ctx.reply(message, { parse_mode: 'Markdown' });
 });
 
 // Команда для просмотра персонального ранга в чате
@@ -1716,12 +1687,12 @@ bot.command('myrank', async (ctx) => {
     const chatId = ctx.chat?.id;
     
     if (!userId) {
-        deliverReadonly(() => ctx.reply(localize('error.unknownUserSentence')));
+        await ctx.reply(localize('error.unknownUserSentence'));
         return;
     }
     
     if (!chatId || chatId > 0) {
-        deliverReadonly(() => ctx.reply(localize('rank.groupOnly')));
+        await ctx.reply(localize('rank.groupOnly'));
         return;
     }
     
@@ -1751,7 +1722,7 @@ bot.command('myrank', async (ctx) => {
 
     message += t(locale, 'rankMotivation');
     
-    deliverReadonly(() => ctx.reply(message, { parse_mode: 'Markdown' }));
+    await ctx.reply(message, { parse_mode: 'Markdown' });
 });
 
 bot.command('titles', async (ctx) => {
@@ -1760,7 +1731,7 @@ bot.command('titles', async (ctx) => {
     if (!userId || !chatId) return;
     const features = await new StatsService().getChatFeatures(userId, chatManager.getActualChatId(chatId));
     const list = features.titles.length ? features.titles.map(title => `• ${titleName(title)}`).join('\n') : localize('titles.empty');
-    deliverReadonly(() => ctx.reply(localize('titles.list', { 0: features.activeTitle ? titleName(features.activeTitle) : localize('titles.none'), 1: list })));
+    await ctx.reply(localize('titles.list', { 0: features.activeTitle ? titleName(features.activeTitle) : localize('titles.none'), 1: list }));
 });
 
 bot.command('title', async (ctx) => {
@@ -1768,11 +1739,11 @@ bot.command('title', async (ctx) => {
     const chatId = ctx.chat?.id;
     const title = normalizeTitle(ctx.message.text.replace(/^\/title(?:@\w+)?(?:\s+|$)/i, '').trim());
     if (!userId || !chatId || !title) {
-        deliverReadonly(() => ctx.reply(localize('titles.usage')));
+        await ctx.reply(localize('titles.usage'));
         return;
     }
     const ok = await new StatsService().setActiveTitle(userId, chatManager.getActualChatId(chatId), title);
-    deliverReadonly(() => ctx.reply(ok ? localize('titles.selected', { 0: titleName(title) }) : localize('titles.locked')));
+    await ctx.reply(ok ? localize('titles.selected', { 0: titleName(title) }) : localize('titles.locked'));
 });
 
 // === Season commands (#11) ===
@@ -1785,7 +1756,7 @@ bot.command('alltime', async (ctx) => {
   try {
     const entries = await statsService.getLeaderboardAlltime(0, 10);
     if (entries.length === 0) {
-      deliverReadonly(() => safeSendMessage(ctx, localize('alltime.empty')));
+      await safeSendMessage(ctx, localize('alltime.empty'));
       return;
     }
     let msg = localize('alltime.header');
@@ -1795,10 +1766,10 @@ bot.command('alltime', async (ctx) => {
         localize('alltime.games', { 0: row.games_played, 1: row.games_won, 2: winrate }) +
         localize('alltime.specialStats', { 0: row.golaya_count, 1: row.eggs_count, 2: row.total_tricks });
     });
-    deliverReadonly(() => safeSendMessage(ctx, msg, { parse_mode: 'Markdown' }));
+    await safeSendMessage(ctx, msg, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Ошибка /alltime:', error);
-    deliverReadonly(() => safeSendMessage(ctx, localize('alltime.error')));
+    await safeSendMessage(ctx, localize('alltime.error'));
   }
 });
 
@@ -1807,7 +1778,7 @@ bot.command('history', async (ctx) => {
   try {
     const history = await statsService.getChampionsHistory();
     if (history.length === 0) {
-      deliverReadonly(() => safeSendMessage(ctx, localize('history.empty')));
+      await safeSendMessage(ctx, localize('history.empty'));
       return;
     }
     let msg = localize('history.header');
@@ -1820,10 +1791,10 @@ bot.command('history', async (ctx) => {
         msg += localize('history.noChampion', { 0: seasonName(season.season_name) });
       }
     });
-    deliverReadonly(() => safeSendMessage(ctx, msg, { parse_mode: 'Markdown' }));
+    await safeSendMessage(ctx, msg, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Ошибка /history:', error);
-    deliverReadonly(() => safeSendMessage(ctx, localize('history.error')));
+    await safeSendMessage(ctx, localize('history.error'));
   }
 });
 
@@ -1832,11 +1803,11 @@ bot.command('end_season', async (ctx) => {
   try {
     const userId = ctx.from?.id;
     if (!userId || userId !== T0KSSS_ID) {
-      deliverReadonly(() => safeSendMessage(ctx, localize('season.unauthorized')));
+      await safeSendMessage(ctx, localize('season.unauthorized'));
       return;
     }
 
-    deliverReadonly(() => safeSendMessage(ctx, localize('season.ending')));
+    await safeSendMessage(ctx, localize('season.ending'));
 
     const result = await statsService.endSeason();
     const champMsg = result.champion
@@ -1849,10 +1820,10 @@ bot.command('end_season', async (ctx) => {
       localize('season.eloReset') +
       localize('season.goodLuck');
 
-    deliverReadonly(() => safeSendMessage(ctx, announcement, { parse_mode: 'Markdown' }));
+    await safeSendMessage(ctx, announcement, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Ошибка /end_season:', error);
-    deliverReadonly(() => safeSendMessage(ctx, localize('season.error', { 0: localize('error.commandFailed') })));
+    await safeSendMessage(ctx, localize('season.error', { 0: localize('error.commandFailed') }));
   }
 });
 
@@ -1864,7 +1835,7 @@ const pendingSwap = new Map<number, {id: number, username: string;}>();
 // Следующий игрок, который напишет /swap, меняется с ним местами.
 // Обмен разрешён только между взятками (когда стол пуст).
 // Обработчик команды /swap (обмен местами игроков)
-bot.command('swap', gameHandler(async (ctx) => {
+bot.command('swap', async (ctx) => {
   try {
     const chatId = ctx.chat?.id;
     const userId = ctx.from?.id;
@@ -1942,17 +1913,17 @@ bot.command('swap', gameHandler(async (ctx) => {
 
     // Получаем и отправляем информацию о текущем состоянии игры
     const gameSummary = game.getGameSummary();
-    publishTable(ctx, actualChatId, game, gameSummary, {
+    await safeSendMessage(ctx, gameSummary, {
         reply_markup: gameKeyboard(actualChatId)
     });
   } catch (error) {
     console.error('Ошибка в команде /swap:', error);
     await safeSendMessage(ctx, localize('swap.error'));
   }
-}));
+});
 
 // Команда /swapcancel для отмены ожидания обмена
-bot.command('swapcancel', gameHandler(async (ctx) => {
+bot.command('swapcancel', async (ctx) => {
   try {
     const chatId = ctx.chat?.id;
     const userId = ctx.from?.id;
@@ -1978,7 +1949,7 @@ bot.command('swapcancel', gameHandler(async (ctx) => {
     console.error('Ошибка в команде /swapcancel:', error);
     await safeSendMessage(ctx, localize('swap.cancelError'));
   }
-}));
+});
 
 
 // Функция для форматирования карт игрока
@@ -2231,9 +2202,6 @@ async function sendPlayerCardsAsStickers(ctx: any, player: Player, gameState: Ga
 
 // Общий для чата и Mini App путь хода: движок, сохранение партии и карты для инлайн-режима.
 async function applyMove(chatId: number, game: BelkaGame, playerId: number, cardIndex: number): Promise<MoveResult> {
-    if (!coordinator.owns(chatId)) return coordinator.run(chatId, () => applyMove(chatId, game, playerId, cardIndex));
-    chatId = chatManager.getActualChatId(chatId);
-    if (games.get(chatId) !== game) return { success: false, message: localize('move.staleSelection') };
     const result = await game.makeMove(playerId, cardIndex);
 
     console.log(`[LOG] Результат хода:`, JSON.stringify(result, null, 2));
@@ -2282,53 +2250,57 @@ async function announceMove(
     chatId: number, game: BelkaGame, result: MoveResult,
     reply: (text: string, extra?: any) => Promise<{ message_id: number }>
 ): Promise<void> {
-    result = JSON.parse(JSON.stringify(result));
-    // Capture the complete old-match presentation before releasing state ownership.
-    const updatedState: GameState = JSON.parse(JSON.stringify(game.getGameState()));
-    const next = updatedState.players[updatedState.currentPlayerIndex];
-    if (updatedState.isActive && next) setMoveTimer(chatId, next.id);
-    const version = {};
-    latestAnnouncement.set(game, version);
-    const generation = tableGeneration(game);
-    const snapshotReply = (text: string, extra?: any) => outgoingQueue.withTable(generation,
-        () => latestAnnouncement.get(game) === version && tableGenerations.get(game) === generation && games.get(chatId) === game && game.getGameState().isActive,
-        () => reply(text, extra)
-    );
-    if (!updatedState.isActive) closeCurrentTable(chatId, game);
-    const deliver = async () => {
-    let historyOutcomes: Promise<PromiseSettledResult<unknown>[]> = Promise.resolve([]);
     // Добавляем подробное логирование
     console.log(`[LOG] isRoundComplete: ${result.isRoundComplete}`);
     console.log(`[LOG] isGameRoundComplete: ${result.isGameRoundComplete}`);
     console.log(`[LOG] roundSummary exists: ${!!result.roundSummary}`);
     console.log(`[LOG] roundResults exists: ${!!result.roundResults}`);
 
-    // Queue summary and results independently: a rejected summary must not lose results.
-    if (result.isRoundComplete) {
-        // Reliable history events are never coalesced or removed as table snapshots.
-        const deliveries: Promise<unknown>[] = [];
-        const deliver = async (send: () => Promise<{ message_id: number }>) => send();
-        if (result.roundSummary) {
-            deliveries.push(deliver(() => reply(result.roundSummary!, {
-                reply_markup: gameKeyboard(chatId)
-            })));
+    // Если раунд завершен, отправляем сводку
+    if (result.isRoundComplete && result.roundSummary) {
+        // Перед отправкой новой сводки удалим прошлые сообщения о ходе с небольшой задержкой
+        scheduleClearTrackedMoveMessages(chatId, 1500);
+        console.log(`[LOG] Отправка сводки раунда: ${result.roundSummary.substring(0, 50)}...`);
+        const sent = await reply(result.roundSummary, {
+          reply_markup: gameKeyboard(chatId)
+        });
+        // Тречим сводку раунда, если это ещё не финальные результаты всего раунда
+        if (!result.isGameRoundComplete) {
+          trackMoveMessage(chatId, sent.message_id);
         }
-        if (result.roundResults) {
-            deliveries.push(deliver(() => reply(result.roundResults!, result.isGameRoundComplete ? {
-                reply_markup: gameKeyboard(chatId, true)
-            } : undefined)));
+        // Если раунд игры завершен (все карты сыграны), отправляем результаты раунда
+        if (result.isGameRoundComplete && result.roundResults) {
+            console.log(`[LOG] Отправка результатов раунда: ${result.roundResults.substring(0, 50)}...`);
+            await reply(result.roundResults, {
+              reply_markup: gameKeyboard(chatId, true)
+          });
+        } else if (result.roundResults) {
+            // Отправляем результаты раунда даже если isGameRoundComplete не установлено,
+            // но результаты есть (возможный баг)
+            console.log(`[LOG] isGameRoundComplete не установлено, но есть результаты раунда - отправляем`);
+            await reply(result.roundResults);
+        } else {
+            console.log(`[LOG] Внимание: результаты раунда не отправлены. isGameRoundComplete: ${result.isGameRoundComplete}, roundResults: ${!!result.roundResults}`);
         }
-        // Attach rejection handlers immediately, but never block table edits on history sends.
-        historyOutcomes = Promise.allSettled(deliveries);
 
+        // Если игра ещё активна, запускаем таймер для следующего игрока
+        const stateAfterRound = game.getGameState();
+        if (stateAfterRound.isActive) {
+            const nextP = stateAfterRound.players[stateAfterRound.currentPlayerIndex];
+            if (nextP) {
+                setMoveTimer(chatId, nextP.id);
+            }
+        }
     }
 
-
+    // Получаем обновленное состояние игры для формирования сообщения
+    const updatedState = game.getGameState();
     const newCurrentPlayer = updatedState.players[updatedState.currentPlayerIndex];
 
-    // Refresh the current table even when a trick/deal completed; history stays separate.
-    if (updatedState.isActive) {
-        // Current-table replacement/editing is owned by the outbox, not a deletion timer.
+    // Отправляем сообщение о ходе только если раунд не завершен
+    if (!result.isRoundComplete) {
+        // Снимок и удаление предыдущих сообщений о ходе (не финальные итоги)
+        scheduleClearTrackedMoveMessages(chatId, 1500);
         // Формируем сообщение о ходе в новом формате
         let moveMessage = localize('state.table');
         updatedState.tableCards.forEach(tableCard => {
@@ -2345,22 +2317,19 @@ async function announceMove(
         // Добавляем информацию о следующем игроке
         if (newCurrentPlayer) {
             moveMessage += localize('state.currentTurn', { 0: newCurrentPlayer.username });
+            // Устанавливаем таймер для следующего игрока
+            setMoveTimer(chatId, newCurrentPlayer.id);
         }
 
-        await snapshotReply(moveMessage, {
+        const sent = await reply(moveMessage, {
           reply_markup: gameKeyboard(chatId)
         });
-        // The outbox owns the current table message and post-replacement cleanup.
+        trackMoveMessage(chatId, sent.message_id);
     }
-    for (const outcome of await historyOutcomes) {
-        if (outcome.status === 'rejected') console.error('[NOTIFY] Round notification failed:', outcome.reason);
-    }
-    };
-    if (!coordinator.effect(deliver)) await deliver();
 }
 
 // Обработчик стикеров и текста для ходов в игре
-bot.on(['sticker', 'text'], gameHandler(async (ctx) => {
+bot.on(['sticker', 'text'], async (ctx) => {
     try {
         const chatId = ctx.chat?.id;
         const userId = ctx.from?.id;
@@ -2491,8 +2460,7 @@ bot.on(['sticker', 'text'], gameHandler(async (ctx) => {
                 return;
             }
 
-            announceMove(actualChatId, game, result, (text, extra) => ctx.reply(text, extra))
-                .catch(error => console.error('[NOTIFY] Move notification failed:', error));
+            await announceMove(actualChatId, game, result, (text, extra) => ctx.reply(text, extra));
         } else {
             // Стикер не распознан как карта
             console.log(`[LOG] Не удалось определить карту по стикеру или тексту`);
@@ -2506,7 +2474,7 @@ bot.on(['sticker', 'text'], gameHandler(async (ctx) => {
         console.error('Ошибка при обработке сообщения:', error);
         await ctx.reply(localize('move.error'));
     }
-}));
+});
 
 // Mini App с 3D-столом: те же партии, что и в чатах
 const webApp = miniAppEnabled ? createWebApp({
@@ -2520,11 +2488,7 @@ const webApp = miniAppEnabled ? createWebApp({
         return found && { chatId: found[0], game: found[1], locale: await localeService.get(found[0]) };
     },
     play({ chatId, game, locale }, userId, card) {
-        return coordinator.run(chatId, () => withLocale(locale, async () => {
-            chatId = chatManager.getActualChatId(chatId);
-            const currentGame = games.get(chatId);
-            if (!currentGame || currentGame !== game) return { success: false, message: localize('move.staleSelection') };
-            game = currentGame;
+        return withLocale(locale, async () => {
             game.setLocale(locale);
             const player = game.getGameState().players.find(item => item.id === userId);
             const cardIndex = player ? player.cards.findIndex(item => cardKey(item) === card) : -1;
@@ -2536,38 +2500,36 @@ const webApp = miniAppEnabled ? createWebApp({
                     .catch(error => console.error('[WEBAPP] Не удалось отправить ход в чат:', error));
             }
             return result;
-        }));
+        });
     }
 }) : undefined;
 webApp?.on('error', error => console.error('[WEBAPP] Ошибка сервера:', error));
+databaseReady.then(() => webApp?.listen(Number(process.env['PORT']) || 3000));
 
 // Запускаем бота
-databaseReady.then(async () => {
+databaseReady.then(() => bot.launch()).then(async () => {
+    console.log('Бот запущен!');
+    
+    // Восстанавливаем сохранённые игры (#6)
     await loadSavedGames();
-    webApp?.listen(Number(process.env['PORT']) || 3000);
-    return bot.launch(async () => {
-        console.log('Бот запущен!');
 
-        try {
-            // Проверяем и включаем инлайн-режим
-            const botInfo = await bot.telegram.getMe();
-            console.log(`Бот ${botInfo.username} успешно запущен!`);
-
-            console.log(`Для активации инлайн-режима, если он еще не активирован:`);
-            console.log(`1. Откройте чат с @BotFather в Telegram`);
-            console.log(`2. Отправьте команду /mybots`);
-            console.log(`3. Выберите вашего бота @${botInfo.username}`);
-            console.log(`4. Нажмите на "Bot Settings"`);
-            console.log(`5. Нажмите на "Inline Mode"`);
-            console.log(`6. Нажмите на "Turn on" и настройте параметры инлайн-режима`);
-        } catch (err) {
-            console.error('Ошибка при получении информации о боте:', err);
-        }
-    });
+    try {
+        // Проверяем и включаем инлайн-режим
+        const botInfo = await bot.telegram.getMe();
+        console.log(`Бот ${botInfo.username} успешно запущен!`);
+        
+        console.log(`Для активации инлайн-режима, если он еще не активирован:`);
+        console.log(`1. Откройте чат с @BotFather в Telegram`);
+        console.log(`2. Отправьте команду /mybots`);
+        console.log(`3. Выберите вашего бота @${botInfo.username}`);
+        console.log(`4. Нажмите на "Bot Settings"`);
+        console.log(`5. Нажмите на "Inline Mode"`);
+        console.log(`6. Нажмите на "Turn on" и настройте параметры инлайн-режима`);
+    } catch (err) {
+        console.error('Ошибка при получении информации о боте:', err);
+    }
 }).catch(err => {
     console.error('Ошибка при запуске бота:', err);
-    closeWebApp();
-    process.exitCode = 1;
 });
 
 // Добавим команду для получения инструкции по активации инлайн-режима
@@ -2575,10 +2537,10 @@ bot.command('inline_setup', async (ctx) => {
     try {
         const botInfo = await ctx.telegram.getMe();
         
-        deliverReadonly(() => ctx.reply(localize('inline.setupInstructions', { 0: botInfo.username })));
+        await ctx.reply(localize('inline.setupInstructions', { 0: botInfo.username }));
     } catch (error) {
         console.error('Ошибка при выполнении команды inline_setup:', error);
-        deliverReadonly(() => ctx.reply(localize('inline.setupError')));
+        await ctx.reply(localize('inline.setupError'));
     }
 });
 
